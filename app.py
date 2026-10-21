@@ -405,7 +405,6 @@ st.markdown(
     """
     <div class="app-header">
         <div class="app-title">🛒 Cartpilot Assistant</div>
-        <div class="app-badge">🎙️ Voice + NLP Active</div>
     </div>
     """,
     unsafe_allow_html=True,

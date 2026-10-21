@@ -107,6 +107,11 @@ def render_chat_interface(container):
 
         # 3. Chat Input Box (Voice injects directly here)
         if prompt := st.chat_input("Speak or type grocery commands..."):
+            # Deduplicate: skip if identical to the last user message (voice double-submit guard)
+            last_user_msgs = [m for m in st.session_state.chat_history if m["role"] == "user"]
+            if last_user_msgs and last_user_msgs[-1]["content"] == prompt:
+                return  # Skip duplicate submission
+
             lang = st.session_state.get("selected_voice_lang", "en-IN")
             log_voice_command(lang, prompt)
             record_turn("user", prompt)

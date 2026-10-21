@@ -314,6 +314,44 @@ def check_ordinal_intent(text: str, parsed_intent=None):
     return None, None, None, len(recs)
 
 
+def check_all_ordinal_intents(text: str, parsed_intent=None):
+    """
+    Finds ALL ordinal references in the text (e.g. 'add first and second item').
+    Returns (list_of_matches, total_shown) where each match is (word, index, item_or_none).
+    """
+    order = st.session_state.session_memory.get("order", {})
+    recs = order.get("last_recommendations") or order.get("last_suggested_items", [])
+    lowered = text.lower()
+    ref = (parsed_intent.target_reference if parsed_intent and parsed_intent.target_reference else "").lower()
+    ref_parts = [r.strip() for r in ref.split(",")] if ref else []
+
+    found = []
+    seen_indices = set()
+
+    for word, idx in ORDINAL_WORDS.items():
+        # Match via text regex OR via LLM target_reference (supports comma-separated: "first,second")
+        if re.search(rf"\b{re.escape(word)}\b", lowered) or word in ref_parts or str(idx) in ref_parts:
+            actual_idx = len(recs) if idx == -1 else idx
+            if actual_idx in seen_indices:
+                continue
+            seen_indices.add(actual_idx)
+
+            if idx == -1:
+                item = recs[-1] if recs else None
+                found.append((word, len(recs), item))
+            elif 1 <= idx <= len(recs):
+                found.append((word, idx, recs[idx - 1]))
+            else:
+                alt_recs = order.get("last_suggested_items", [])
+                if 1 <= idx <= len(alt_recs):
+                    found.append((word, idx, alt_recs[idx - 1]))
+                else:
+                    found.append((word, idx, None))
+
+    found.sort(key=lambda x: x[1])
+    return found, len(recs)
+
+
 def resolve_ordinal_reference(text: str) -> Optional[dict]:
     """Resolves phrases like 'the second one' or 'first item' to the shown results."""
     _, _, item, _ = check_ordinal_intent(text)
@@ -464,41 +502,71 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
             "confirmation_override": build_order_confirmation_message(ACTION_CHECKOUT),
         }
 
-    # 1. Check for Ordinal References ('add the second one', 'first item', 'I got it at the first item')
-    ord_word, ord_idx, ord_item, total_shown = check_ordinal_intent(user_query, parsed_intent=parsed_intent)
-    if ord_word is not None and (action in (ACTION_ADD_TO_CART, ACTION_GENERAL) or any(w in q_lower for w in ["add", "put", "take", "want", "at", "get", "one", "item"])):
-        if ord_item:
-            res = add_item_to_cart(ord_item, quantity=1)
-            return {
-                "action": ACTION_ADD_TO_CART,
-                "cart_changed": True,
-                "needs_clarification": False,
-                "added_info": res,
-                "confirmation_override": f"🛒 Added **1x {ord_item['name']}** ({ord_item.get('unit', '')}) to your shopping list! (Subtotal: **\\${get_cart_total():.2f}**)",
-            }
-        else:
-            if total_shown == 0:
+    # 1. Check for Ordinal References ('add the second one', 'first and second item')
+    all_ordinals, total_shown = check_all_ordinal_intents(user_query, parsed_intent=parsed_intent)
+
+    if all_ordinals and (action in (ACTION_ADD_TO_CART, ACTION_GENERAL) or any(w in q_lower for w in ["add", "put", "take", "want", "at", "get", "one", "item"])):
+        # Multi-ordinal: 'add first and second item'
+        if len(all_ordinals) > 1:
+            added_names = []
+            for _word, _idx, _item in all_ordinals:
+                if _item:
+                    add_item_to_cart(_item, quantity=1)
+                    added_names.append(f"**{_item['name']}** ({_item.get('unit', '')})")
+
+            if added_names:
+                names_str = ", ".join(added_names)
                 return {
-                    "action": ACTION_GENERAL,
-                    "cart_changed": False,
+                    "action": ACTION_ADD_TO_CART,
+                    "cart_changed": True,
                     "needs_clarification": False,
-                    "confirmation_override": "There are no previous product recommendations active. Please search for an item first (e.g., *\"Show organic tea\"*).",
-                }
-            elif total_shown == 1:
-                only_item = st.session_state.session_memory["order"]["last_recommendations"][0]["name"]
-                return {
-                    "action": ACTION_GENERAL,
-                    "cart_changed": False,
-                    "needs_clarification": False,
-                    "confirmation_override": f"There is no **{ord_word}** item in the list shown above. Only **1 item** was found: **{only_item}**. Say *\"add it\"* to include it!",
+                    "confirmation_override": f"🛒 Added {names_str} to your shopping list! (Subtotal: **\\${get_cart_total():.2f}**)",
                 }
             else:
+                missing_indices = [str(_idx) for _word, _idx, _item in all_ordinals if not _item]
                 return {
                     "action": ACTION_GENERAL,
                     "cart_changed": False,
                     "needs_clarification": False,
-                    "confirmation_override": f"There is no **{ord_word}** item. The previous list only contains **{total_shown} items**.",
+                    "confirmation_override": f"Couldn't find items at position(s) {', '.join(missing_indices)} in the previous results. Only **{total_shown} items** were shown.",
                 }
+
+        # Single ordinal: 'add the second one'
+        else:
+            ord_word, ord_idx, ord_item = all_ordinals[0]
+            if ord_item:
+                res = add_item_to_cart(ord_item, quantity=1)
+                return {
+                    "action": ACTION_ADD_TO_CART,
+                    "cart_changed": True,
+                    "needs_clarification": False,
+                    "added_info": res,
+                    "confirmation_override": f"🛒 Added **1x {ord_item['name']}** ({ord_item.get('unit', '')}) to your shopping list! (Subtotal: **\\${get_cart_total():.2f}**)",
+                }
+            else:
+                if total_shown == 0:
+                    return {
+                        "action": ACTION_GENERAL,
+                        "cart_changed": False,
+                        "needs_clarification": False,
+                        "confirmation_override": "There are no previous product recommendations active. Please search for an item first (e.g., *\"Show organic tea\"*).",
+                    }
+                elif total_shown == 1:
+                    recs_list = order.get("last_recommendations") or order.get("last_suggested_items", [])
+                    only_item = recs_list[0].get("name", "Unknown") if recs_list else "Unknown"
+                    return {
+                        "action": ACTION_GENERAL,
+                        "cart_changed": False,
+                        "needs_clarification": False,
+                        "confirmation_override": f"There is no **{ord_word}** item in the list shown above. Only **1 item** was found: **{only_item}**. Say *\"add it\"* to include it!",
+                    }
+                else:
+                    return {
+                        "action": ACTION_GENERAL,
+                        "cart_changed": False,
+                        "needs_clarification": False,
+                        "confirmation_override": f"There is no **{ord_word}** item. The previous list only contains **{total_shown} items**.",
+                    }
 
     # 2. Check for Pronoun / Smart Suggestion References ('add both', 'add it', 'yes add that')
     if action in (ACTION_ADD_TO_CART, ACTION_GENERAL):
@@ -576,23 +644,39 @@ def extract_allergen_restrictions(user_query: str) -> List[str]:
     return found
 
 
+def _normalize_text(text: str) -> str:
+    """Normalize text for matching: strip markdown, dashes, and special Unicode chars."""
+    text = text.replace('\u2013', '-').replace('\u2014', '-').replace('\u2012', '-')
+    text = text.replace('\u2018', "'").replace('\u2019', "'")
+    text = text.replace('\u201c', '"').replace('\u201d', '"')
+    text = re.sub(r'[*_`]', '', text)  # Strip markdown bold/italic markers
+    return text.lower()
+
+
 def sync_shown_items_from_response(response_text: str):
     """
     Scans the bot's response text for product names in the exact order they were displayed.
     Updates last_recommendations so 'add the second one' matches exactly what the user saw on screen!
+    Uses normalized matching to handle markdown formatting and special Unicode characters.
     """
     if not response_text or "df" not in st.session_state or st.session_state.df is None:
         return
     
     df = st.session_state.df
-    text_lower = response_text.lower()
+    text_normalized = _normalize_text(response_text)
     matched = []
+    matched_positions = set()
     
     for _, row in df.iterrows():
         name = str(row.get("name", "")).strip()
-        if name and len(name) > 3 and name.lower() in text_lower:
-            pos = text_lower.find(name.lower())
-            matched.append((pos, row.to_dict()))
+        if name and len(name) > 3:
+            name_normalized = _normalize_text(name)
+            if name_normalized in text_normalized:
+                pos = text_normalized.find(name_normalized)
+                # Avoid duplicate entries from substring names matching at same position
+                if pos not in matched_positions:
+                    matched_positions.add(pos)
+                    matched.append((pos, row.to_dict()))
             
     matched.sort(key=lambda x: x[0])
     ordered_items = [item for _, item in matched]

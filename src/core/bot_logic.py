@@ -224,6 +224,20 @@ Conversational Reasoning & STT Acoustic Correction Rules:
 7. "CHECKOUT": User wants to finalize or place order ("Checkout", "Place order", "Order now", "Pay", "place order now").
 8. "VIEW_MENU": Browsing or discovering ("Show organic fruits", "Show vegan snacks and green tea").
 9. "GENERAL": Greetings, cooking advice, questions ("What is the best way to keep avocados from turning brown?"). If user is asking a general question, DO NOT extract items into "items" unless they explicitly ask to add/buy them.
+10. Recommendation Requests: If the user asks for recommendations, suggestions, pairings, or complementary items based on their cart WITHOUT explicitly saying "add" (e.g. "recommend items for my cart", "suggest something", "what goes well with my items", "what else should I buy", "I guess I would recommend the item that I have"), set action: "GENERAL". Do NOT set action: "ADD_TO_CART" unless they explicitly request adding.
+11. Multi-Ordinal References: When the user references multiple positions (e.g. "add first and second item", "add the 1st and 3rd"), set target_reference to a comma-separated string: "first,second" or "1,3". Keep items array empty for ordinal references.
+
+STT Brand Name Acoustic Corrections (voice often misrecognizes brand names):
+- "green really" / "green rallye" / "green valley" -> "GreenValley"
+- "morning due" / "morning dew" -> "MorningDew"
+- "sun kissed" / "son kissed" -> "SunKissed"
+- "farm fresh" / "form fresh" -> "FarmFresh"
+- "pure harvest" -> "PureHarvest"
+- "gold standard" -> "Gold Standard"
+- "everyday basics" -> "Everyday Basics"
+- "daily delight" / "daily the light" -> "Daily Delight"
+- "premium select" -> "Premium Select"
+Always apply these corrections to cleaned_search_query and item_name fields.
 
 Translation:
 - Translate Hindi/Hinglish food items to standard English (doodh -> milk, chai patti -> tea, cheeni -> sugar, tamatar -> tomato, pyaj -> onion, atta -> flour, chawal -> rice, kela -> banana, seb -> apple).

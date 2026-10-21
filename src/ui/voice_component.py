@@ -161,6 +161,11 @@ def render_voice_controller():
             <script>
                 let recognition = null;
                 let isListening = false;
+                let lastSubmittedText = '';
+                let isSubmitting = false;
+                let finalTranscript = '';
+                let silenceTimer = null;
+                const SILENCE_TIMEOUT = 2000; // 2s of silence = user finished speaking
 
                 function stopAllSpeech() {{
                     try {{
@@ -182,8 +187,8 @@ def render_voice_controller():
                 if ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window) {{
                     const SpeechRecognitionClass = window.SpeechRecognition || window.webkitSpeechRecognition;
                     recognition = new SpeechRecognitionClass();
-                    recognition.continuous = false;
-                    recognition.interimResults = false;
+                    recognition.continuous = true;
+                    recognition.interimResults = true;
                     recognition.lang = '{lang_code}';
 
                     recognition.onstart = function() {{
@@ -195,9 +200,51 @@ def render_voice_controller():
                     }};
 
                     recognition.onresult = function(event) {{
-                        const transcript = event.results[0][0].transcript.trim();
-                        document.getElementById('statusLabel').innerText = 'Captured: "' + transcript + '"';
+                        // Accumulate all final segments; show interim text as live preview
+                        let interim = '';
+                        finalTranscript = '';
+                        for (let i = 0; i < event.results.length; i++) {{
+                            if (event.results[i].isFinal) {{
+                                finalTranscript += event.results[i][0].transcript;
+                            }} else {{
+                                interim += event.results[i][0].transcript;
+                            }}
+                        }}
+                        
+                        // Live feedback in status label
+                        const displayText = (finalTranscript + ' ' + interim).trim();
+                        if (displayText) {{
+                            document.getElementById('statusLabel').innerText = '🎤 "' + displayText + '"';
+                        }}
+                        
+                        // Reset silence timer — user is still speaking
+                        if (silenceTimer) clearTimeout(silenceTimer);
+                        silenceTimer = setTimeout(() => {{
+                            // User stopped speaking for 2s — finalize
+                            recognition.stop();
+                        }}, SILENCE_TIMEOUT);
+                    }};
+
+                    recognition.onerror = function(event) {{
+                        isListening = false;
                         resetMicUI();
+                        document.getElementById('statusLabel').innerText = '⚠️ Error: ' + event.error;
+                    }};
+
+                    recognition.onend = function() {{
+                        isListening = false;
+                        resetMicUI();
+                        if (silenceTimer) {{ clearTimeout(silenceTimer); silenceTimer = null; }}
+                        
+                        // Submit the accumulated final transcript
+                        const transcript = finalTranscript.trim();
+                        finalTranscript = '';
+                        
+                        if (!transcript || transcript === lastSubmittedText || isSubmitting) return;
+                        isSubmitting = true;
+                        lastSubmittedText = transcript;
+                        
+                        document.getElementById('statusLabel').innerText = 'Captured: "' + transcript + '"';
                         
                         // Inject transcript into Streamlit's Chat Input textarea and submit
                         try {{
@@ -222,30 +269,15 @@ def render_voice_controller():
                                         sendBtn.removeAttribute('disabled');
                                         sendBtn.click();
                                     }}
-                                    chatTextarea.dispatchEvent(new KeyboardEvent('keydown', {{
-                                        key: 'Enter',
-                                        code: 'Enter',
-                                        keyCode: 13,
-                                        which: 13,
-                                        bubbles: true,
-                                        cancelable: true
-                                    }}));
+                                    setTimeout(() => {{ isSubmitting = false; }}, 800);
                                 }}, 300);
+                            }} else {{
+                                isSubmitting = false;
                             }}
                         }} catch (err) {{
                             console.log("Could not auto-submit to chat input:", err);
+                            isSubmitting = false;
                         }}
-                    }};
-
-                    recognition.onerror = function(event) {{
-                        isListening = false;
-                        resetMicUI();
-                        document.getElementById('statusLabel').innerText = '⚠️ Error: ' + event.error;
-                    }};
-
-                    recognition.onend = function() {{
-                        isListening = false;
-                        resetMicUI();
                     }};
                 }} else {{
                     document.getElementById('statusLabel').innerText = '⚠️ Speech Recognition API not supported in this browser. Please use Chrome/Edge.';
@@ -262,8 +294,14 @@ def render_voice_controller():
                     stopAllSpeech();
                     if (!recognition) return;
                     if (isListening) {{
+                        // Manual stop — triggers onend which submits accumulated transcript
+                        if (silenceTimer) {{ clearTimeout(silenceTimer); silenceTimer = null; }}
                         recognition.stop();
                     }} else {{
+                        // Reset state for fresh recording session
+                        finalTranscript = '';
+                        lastSubmittedText = '';
+                        isSubmitting = false;
                         recognition.lang = '{lang_code}';
                         try {{
                             recognition.start();
