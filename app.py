@@ -264,17 +264,47 @@ st.markdown(
             border-color: {_accent_hover} !important;
         }}
 
-        /* ── Expander, Selectbox & Progress ── */
+        /* ── Expander, Selectbox, Checkbox & Progress ── */
         div[data-testid="stExpander"] {{
             border: 1px solid {_border} !important;
             border-radius: 12px !important;
             background: {_card} !important;
             color: {_text} !important;
         }}
+        div[data-testid="stExpander"] details,
+        div[data-testid="stExpander"] summary,
+        div[data-testid="stExpander"] div[data-testid="stExpanderDetails"] {{
+            background: {_card} !important;
+            color: {_text} !important;
+            border-radius: 12px !important;
+        }}
+        div[data-testid="stExpander"] summary:hover {{
+            background: {_card_alt} !important;
+        }}
+        div[data-testid="stExpander"] summary p,
+        div[data-testid="stExpander"] summary span,
+        div[data-testid="stExpander"] summary svg {{
+            color: {_text} !important;
+        }}
+        div[data-testid="stCheckbox"] label,
+        div[data-testid="stCheckbox"] label p,
+        div[data-testid="stCheckbox"] label span {{
+            color: {_text} !important;
+        }}
         div[data-testid="stSelectbox"] > div > div {{
             background-color: {_card} !important;
             color: {_text} !important;
             border-color: {_border_strong} !important;
+        }}
+        div[data-testid="stSelectbox"] > div > div * {{
+            color: {_text} !important;
+        }}
+        div[data-testid="stSelectbox"] svg {{
+            color: {_text} !important;
+        }}
+        div[data-testid="stCaptionContainer"],
+        div[data-testid="stCaptionContainer"] * {{
+            color: {_muted} !important;
         }}
         .stProgress > div > div {{
             background: {_green} !important;
