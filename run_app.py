@@ -41,7 +41,7 @@ streamlit_proc = subprocess.Popen(
 
 print("\n" + "=" * 70)
 print("  VOICE COMMAND SHOPPING ASSISTANT RUNNING!")
-print("  - Streamlit Web UI: http://127.0.0.1:8501")
+print("  - Streamlit Web UI: http://localhost:8501")
 print("  - Swagger API Docs:  http://127.0.0.1:8000/docs")
 print("=" * 70 + "\n")
 

@@ -35,8 +35,20 @@ PRONOUN_REFERENCE_PATTERNS = [
     r"\bthis one\b", r"\bthis item\b",
     r"\bsame item\b", r"\bsame one\b",
     r"\blast item\b", r"\blast one\b",
-    r"\bit\b", r"\bthat\b",
+    r"\badd it\b", r"\badd that\b", r"\badd them\b",
+    r"\binclude it\b", r"\binclude that\b", r"\binclude them\b",
+    r"\btake it\b", r"\btake that\b", r"\btake them\b",
+    r"\bget it\b", r"\bget that\b",
+    r"\bput it\b", r"\bput that\b",
+    r"\byes it\b", r"\byes that\b",
+    r"\byour suggestion\b", r"\bsuggestions?\b",
 ]
+
+_NON_PRODUCT_TOKENS = {
+    "it", "that", "this", "both", "one", "previous", "last", "same", "item",
+    "yes", "ok", "okay", "sure", "please", "add", "take", "get", "put",
+    "include", "also", "the",
+}
 
 
 def initialize_session_memory():
@@ -200,6 +212,7 @@ def clear_cart():
     initialize_session_memory()
     st.session_state.session_memory["order"]["selected_items"] = []
     st.session_state.session_memory["order"]["last_suggested_items"] = []
+    st.session_state.session_memory["order"]["last_recommended_item"] = None
     log_cart_action("CLEAR_ALL", "All Items", 0, 0.0)
 
 
@@ -320,22 +333,51 @@ def resolve_ordinal_reference(text: str) -> Optional[dict]:
     return item
 
 
-def resolve_pronoun_reference(text: str) -> Optional[dict]:
+def _has_explicit_product_items(parsed_intent) -> bool:
+    """Returns True if parsed_intent contains concrete product names rather than bare pronouns."""
+    if not parsed_intent or not getattr(parsed_intent, "items", None):
+        return False
+    for it in parsed_intent.items:
+        name = it.item_name if hasattr(it, "item_name") else str(it.get("item_name", ""))
+        words = set(re.findall(r"[a-z]+", name.lower()))
+        if words - _NON_PRODUCT_TOKENS:
+            return True
+    return False
+
+
+def resolve_pronoun_reference(text: str, parsed_intent=None) -> Optional[dict]:
     """Resolves 'add it', 'that one', 'add both' to recent suggestions."""
     order = st.session_state.session_memory.get("order", {})
-    lowered = text.lower()
+    lowered = text.lower().strip()
 
     # If the user specified an explicit ordinal position ('first', 'second', 'third', 'last'), DO NOT treat as pronoun 'it'
     for ord_w in ORDINAL_WORDS.keys():
         if re.search(rf"\b{re.escape(ord_w)}\b", lowered):
             return None
 
+    # Do not hijack commands that explicitly name concrete products to add
+    if _has_explicit_product_items(parsed_intent):
+        return None
+
+    # Honor LLM-resolved target_reference ("both", "it", "that") directly
+    llm_ref = (getattr(parsed_intent, "target_reference", None) or "").lower().strip()
+    if llm_ref == "both" and order.get("last_suggested_items"):
+        return order["last_suggested_items"]
+    if llm_ref in ("it", "that", "this"):
+        if order.get("last_suggested_items"):
+            return order["last_suggested_items"][0]
+        if order.get("last_recommended_item"):
+            return order["last_recommended_item"]
+
     # Check for 'add both'
     if "both" in lowered and order.get("last_suggested_items"):
         return order["last_suggested_items"]
 
-    # Check if referring to active smart suggestion
-    if any(re.search(pat, lowered) for pat in PRONOUN_REFERENCE_PATTERNS):
+    # Check if referring to active smart suggestion (explicit phrase or standalone 'it'/'that')
+    cleaned_words = [w for w in re.findall(r"[a-z]+", lowered) if w not in {"yes", "ok", "okay", "sure", "please", "haan", "ha"}]
+    is_bare_pronoun = cleaned_words in (["it"], ["that"], ["this"])
+
+    if is_bare_pronoun or any(re.search(pat, lowered) for pat in PRONOUN_REFERENCE_PATTERNS):
         if order.get("last_suggested_items"):
             return order["last_suggested_items"][0]
         if order.get("last_recommended_item"):
@@ -433,8 +475,16 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
     action = parsed_intent.action if parsed_intent else ACTION_GENERAL
     q_lower = user_query.lower()
 
-    # Fast Match: Clear Cart (English & Hindi: 'clear list', 'sab clear kar do', 'kuchh nahin chahie')
-    if action == ACTION_CLEAR_CART or any(w in q_lower for w in ["clear", "empty cart", "empty list", "sab clear", "kuchh nahin", "kuch nahi", "kuchh nhi", "sab hata do"]):
+    # Fast Match: Clear Cart (require explicit clear/empty/cancel/reset intent — never wipe on ambiguous 'Out.')
+    has_explicit_clear_word = bool(
+        re.search(r"\b(?:clear|empty|reset|wipe)\b", q_lower)
+        or any(w in q_lower for w in ["sab clear", "kuchh nahin", "kuch nahi", "kuchh nhi", "sab hata do", "sab saaf", "cancel my order"])
+    )
+    has_clear_cmd = bool(
+        re.search(r"\b(?:clear|empty|reset|wipe)\b", q_lower)
+        and re.search(r"\b(?:cart|list|order|all|everything|basket)\b", q_lower)
+    )
+    if (action == ACTION_CLEAR_CART and has_explicit_clear_word) or has_clear_cmd or any(w in q_lower for w in ["empty cart", "empty list", "clear cart", "clear list", "sab clear", "kuchh nahin", "kuch nahi", "kuchh nhi", "sab hata do"]):
         clear_cart()
         return {
             "action": ACTION_CLEAR_CART,
@@ -443,8 +493,9 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
             "confirmation_override": build_order_confirmation_message(ACTION_CLEAR_CART),
         }
 
-    # Fast Match: View Cart (English & Hindi: 'what is in my cart', 'updated cart', 'cart dikhao')
-    if action == ACTION_VIEW_CART or any(w in q_lower for w in ["what is in my cart", "show cart", "view cart", "updated cart", "mera cart", "list dikhao", "cart dikhao"]):
+    # Fast Match: View Cart (unless user is explicitly checking out in the same breath)
+    wants_checkout = action == ACTION_CHECKOUT or any(w in q_lower for w in ["checkout", "check out", "place order", "order now"])
+    if not wants_checkout and (action == ACTION_VIEW_CART or any(w in q_lower for w in ["what is in my cart", "show cart", "view cart", "updated cart", "mera cart", "list dikhao", "cart dikhao"])):
         return {
             "action": ACTION_VIEW_CART,
             "cart_changed": False,
@@ -502,7 +553,7 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
 
     # 2. Check for Pronoun / Smart Suggestion References ('add both', 'add it', 'yes add that')
     if action in (ACTION_ADD_TO_CART, ACTION_GENERAL):
-        pronoun_match = resolve_pronoun_reference(user_query)
+        pronoun_match = resolve_pronoun_reference(user_query, parsed_intent=parsed_intent)
         if pronoun_match:
             if isinstance(pronoun_match, list):  # 'add both'
                 added_names = []
@@ -528,8 +579,67 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
                     "confirmation_override": f"🛒 Added **1x {pronoun_match['name']}** ({pronoun_match.get('unit', '')}) to your shopping list! (Subtotal: **${get_cart_total():.2f}**)",
                 }
 
-    # 5. Remove Item Action
-    if action == ACTION_REMOVE_ITEM:
+    # 5. Remove Item Action (supports multi-item remove_items from LLM + exclusion/single removal)
+    if action == ACTION_REMOVE_ITEM or re.search(r"\b(?:except|keep only)\b", q_lower):
+        rem_list = getattr(parsed_intent, "remove_items", None) or []
+        if rem_list:
+            removed_names = []
+            for target_name in rem_list:
+                rem = remove_item_from_cart(target_name)
+                if rem:
+                    removed_names.append(rem["name"])
+            if removed_names:
+                total = get_cart_total()
+                count = get_cart_items_count()
+                return {
+                    "action": ACTION_REMOVE_ITEM,
+                    "cart_changed": True,
+                    "needs_clarification": False,
+                    "confirmation_override": f"🗑️ Removed {', '.join(f'**{n}**' for n in removed_names)} from your shopping list.\n\n🛒 **Current List ({count} items • \\${total:.2f})**.",
+                }
+
+        except_match = re.search(r"\bexcept\s+(.+)$", q_lower)
+        keep_match = re.search(r"\bkeep\s+only\s+(.+)$", q_lower)
+        keep_phrase = (except_match or keep_match).group(1).strip() if (except_match or keep_match) else None
+
+        if keep_phrase:
+            import difflib
+            selected = order.get("selected_items", [])
+            if not selected:
+                return {
+                    "action": ACTION_REMOVE_ITEM,
+                    "cart_changed": False,
+                    "needs_clarification": False,
+                    "confirmation_override": "Your shopping list is already empty.",
+                }
+            keep_clean = re.sub(r"[^\w\s]", " ", keep_phrase).strip()
+            keep_tokens = set(re.findall(r"\b\w{3,}\b", keep_clean))
+            kept_items = []
+            removed_names = []
+            for it in selected:
+                name_low = it["name"].lower()
+                name_tokens = set(re.findall(r"\b\w{3,}\b", name_low))
+                sim = difflib.SequenceMatcher(None, keep_clean, name_low).ratio()
+                if (keep_clean in name_low) or (keep_tokens & name_tokens) or sim >= 0.45:
+                    kept_items.append(it)
+                else:
+                    removed_names.append(it["name"])
+            order["selected_items"] = kept_items
+            if removed_names:
+                kept_str = ", ".join(f"**{k['name']}**" for k in kept_items) or "nothing"
+                return {
+                    "action": ACTION_REMOVE_ITEM,
+                    "cart_changed": True,
+                    "needs_clarification": False,
+                    "confirmation_override": f"🗑️ Removed {', '.join(removed_names)}. Kept {kept_str} in your basket. (Total: **\\${get_cart_total():.2f}**)",
+                }
+            return {
+                "action": ACTION_REMOVE_ITEM,
+                "cart_changed": False,
+                "needs_clarification": False,
+                "confirmation_override": f"Only matching items for '{keep_phrase}' are in your basket.",
+            }
+
         target = parsed_intent.cleaned_search_query if parsed_intent else user_query
         removed = remove_item_from_cart(target)
         if removed:

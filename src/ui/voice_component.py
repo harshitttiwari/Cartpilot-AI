@@ -1,300 +1,419 @@
 # voice_component.py
+import os
 import re
 import unicodedata
 import warnings
+from typing import Optional
+
 import streamlit as st
 import streamlit.components.v1 as components
+from groq import Groq
 
-# Languages for Speech-to-Text (STT) and Voice Synthesis
 SUPPORTED_LANGUAGES = {
-    "English (India) 🇮🇳": "en-IN",
-    "English (US) 🇺🇸": "en-US",
-    "Hindi (हिंदी) 🇮🇳": "hi-IN",
-
+    "English (India)": "en-IN",
+    "English (US)": "en-US",
+    "Hindi (हिंदी)": "hi-IN",
 }
 
-def render_voice_controller():
-    """
-    Renders an interactive Voice Command Controller above the chat interface.
-    Features:
-    - Real-time Web Speech API Microphone recorder
-    - Multi-language Speech Recognition (English, Hindi, Spanish, etc.)
-    - Visual pulse animation during listening state
-    - TTS (Text-to-Speech) Audio toggle switch
-    - Automatic injection into the chat prompt
-    """
-    if "voice_enabled" not in st.session_state:
-        st.session_state.voice_enabled = True
+_GROQ_WHISPER_MODELS = (
+    "whisper-large-v3-turbo",
+    "whisper-large-v3",
+)
 
+_GROCERY_STT_PROMPT = (
+    "Grocery shopping voice command in English, Hindi, or Hinglish: "
+    "milk, bread, eggs, apples, bananas, pineapple, butter, cheese, onions, "
+    "tomatoes, rice, tea, coffee, sugar, add, remove, clear cart, checkout."
+)
+
+
+def _get_groq_api_key() -> Optional[str]:
+    val = os.getenv("GROQ_API_KEY")
+    if val:
+        return val
+    try:
+        if hasattr(st, "secrets") and "GROQ_API_KEY" in st.secrets:
+            return st.secrets["GROQ_API_KEY"]
+    except Exception:
+        pass
+    return None
+
+
+@st.cache_resource
+def _get_groq_stt_client(api_key: str) -> Groq:
+    return Groq(api_key=api_key)
+
+
+def transcribe_audio_with_groq(
+    audio_bytes: bytes,
+    lang_code: str = "en-IN",
+    filename: str = "voice_command.webm",
+) -> str:
+    """
+    Transcribes recorded microphone audio using Groq Whisper (whisper-large-v3-turbo
+    with whisper-large-v3 fallback).
+    """
+    if not audio_bytes:
+        return ""
+
+    api_key = _get_groq_api_key()
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY is not set. Unable to transcribe audio.")
+
+    client = _get_groq_stt_client(api_key)
+    whisper_lang = (lang_code or "en").split("-")[0].lower()
+    if whisper_lang not in {"en", "hi"}:
+        whisper_lang = "en"
+
+    last_err = None
+    for model_name in _GROQ_WHISPER_MODELS:
+        try:
+            transcription = client.audio.transcriptions.create(
+                file=(filename, audio_bytes),
+                model=model_name,
+                language=whisper_lang,
+                prompt=_GROCERY_STT_PROMPT,
+                response_format="text",
+                temperature=0.0,
+            )
+            text = transcription.strip() if isinstance(transcription, str) else getattr(transcription, "text", "").strip()
+            if text:
+                return text
+        except Exception as e:
+            last_err = e
+            continue
+
+    raise RuntimeError(f"Groq Whisper transcription failed: {last_err}")
+
+
+def render_voice_controller() -> Optional[str]:
+    """
+    Renders an auto-stopping Groq Whisper voice bar above the chat area.
+    Uses browser MediaRecorder + Web Audio AnalyserNode to detect silence and
+    automatically stop recording ~1.5s after you finish speaking, then sends
+    the audio to FastAPI /api/transcribe (Groq Whisper).
+    """
     if "tts_enabled" not in st.session_state:
         st.session_state.tts_enabled = True
 
     if "selected_voice_lang" not in st.session_state:
         st.session_state.selected_voice_lang = "en-IN"
 
+    groq_ready = bool(_get_groq_api_key())
+
     with st.container():
-        ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([1.6, 1.3, 0.8])
+        ctrl_col1, ctrl_col2 = st.columns([1.5, 1.0])
 
         with ctrl_col1:
             lang_label = st.selectbox(
-                "🌐 Language",
+                "Language",
                 options=list(SUPPORTED_LANGUAGES.keys()),
                 index=0,
                 key="voice_language_select",
                 label_visibility="collapsed",
-                help="Select your spoken language for voice recognition",
+                help="Spoken language for voice input",
             )
             lang_code = SUPPORTED_LANGUAGES[lang_label]
             st.session_state.selected_voice_lang = lang_code
 
         with ctrl_col2:
             st.session_state.tts_enabled = st.checkbox(
-                "🔊 Read Aloud (TTS)",
+                "Voice replies",
                 value=st.session_state.tts_enabled,
-                help="Automatically speak bot confirmations and smart suggestions",
+                help="Speak order confirmations aloud",
             )
 
-        with ctrl_col3:
-            st.markdown("<div style='text-align:right;padding-top:4px;'><span style='color:#00e676;font-size:0.8rem;font-weight:600;'>🟢 Mic Ready</span></div>", unsafe_allow_html=True)
+        is_dark = st.session_state.get("dark_mode", False)
+        stop_bg = "#212723" if is_dark else "#F1ECE3"
+        stop_fg = "#F3F1EC" if is_dark else "#1F1D1A"
+        stop_bd = "#38413C" if is_dark else "#DDD4C6"
+        stop_hv = "#2A312D" if is_dark else "#E7DFD2"
+        status_fg = "#9AA39C" if is_dark else "#5C574F"
 
-        # Web Speech API Controller Component with Instant Speech Interruption
-        mic_component_html = f"""
+        mic_html = f"""
         <!DOCTYPE html>
         <html>
         <head>
             <style>
                 * {{ box-sizing: border-box; margin: 0; padding: 0; }}
                 body {{
-                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
                     background: transparent;
                     display: flex;
                     align-items: center;
                     gap: 10px;
-                    padding: 2px 0;
+                    padding: 4px 2px;
                 }}
-                .mic-button {{
-                    background: linear-gradient(135deg, #FF4B4B 0%, #FF8533 100%);
-                    color: white;
+                .mic-btn {{
+                    background: #C85A32;
+                    color: #FAF7F2;
                     border: none;
-                    border-radius: 20px;
-                    padding: 6px 15px;
-                    font-size: 12px;
+                    border-radius: 999px;
+                    padding: 7px 16px;
+                    font-size: 12.5px;
                     font-weight: 600;
                     cursor: pointer;
                     display: inline-flex;
                     align-items: center;
-                    gap: 5px;
-                    box-shadow: 0 2px 8px rgba(255, 75, 75, 0.3);
-                    transition: all 0.2s ease;
+                    gap: 6px;
+                    transition: background 0.15s ease, transform 0.15s ease;
                     outline: none;
                 }}
-                .mic-button:hover {{
-                    transform: translateY(-1px);
-                    box-shadow: 0 4px 12px rgba(255, 75, 75, 0.45);
+                .mic-btn:hover {{ background: #B14D28; transform: translateY(-1px); }}
+                .mic-btn.listening {{
+                    background: #9E3B1C;
+                    box-shadow: 0 0 0 4px rgba(200, 90, 50, 0.22);
                 }}
-                .mic-button.listening {{
-                    background: linear-gradient(135deg, #e74c3c 0%, #c0392b 100%);
-                    animation: pulse 1.5s infinite;
-                    box-shadow: 0 0 16px rgba(231, 76, 60, 0.8);
-                }}
-                .stop-button {{
-                    background: rgba(255, 255, 255, 0.08);
-                    color: #E0E0E0;
-                    border: 1px solid rgba(255, 255, 255, 0.15);
-                    border-radius: 20px;
-                    padding: 6px 13px;
+                .mic-btn:disabled {{ opacity: 0.45; cursor: not-allowed; }}
+                .stop-btn {{
+                    background: {stop_bg};
+                    color: {stop_fg};
+                    border: 1px solid {stop_bd};
+                    border-radius: 999px;
+                    padding: 7px 13px;
                     font-size: 12px;
                     font-weight: 600;
                     cursor: pointer;
-                    display: inline-flex;
-                    align-items: center;
-                    gap: 5px;
-                    transition: all 0.2s ease;
                     outline: none;
                 }}
-                .stop-button:hover {{
-                    background: rgba(255, 75, 75, 0.2);
-                    border-color: #FF4B4B;
-                    color: #FF4B4B;
-                    transform: translateY(-1px);
+                .stop-btn:hover {{ background: {stop_hv}; }}
+                .status {{
+                    font-size: 12px;
+                    color: {status_fg};
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 6px;
+                }}
+                .meter {{
+                    display: none;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 50%;
+                    background: #C85A32;
+                    animation: pulse 1.1s infinite;
                 }}
                 @keyframes pulse {{
-                    0% {{ transform: scale(1); }}
-                    50% {{ transform: scale(1.04); }}
-                    100% {{ transform: scale(1); }}
-                }}
-                .status-badge {{
-                    font-size: 12px;
-                    color: #999;
-                    display: inline-flex;
-                    align-items: center;
-                    gap: 5px;
-                }}
-                .recording-indicator {{
-                    display: none;
-                    width: 7px;
-                    height: 7px;
-                    background-color: #ff3333;
-                    border-radius: 50%;
-                    animation: blink 1s infinite;
-                }}
-                @keyframes blink {{
-                    0%, 100% {{ opacity: 1; }}
-                    50% {{ opacity: 0.2; }}
+                    0%, 100% {{ transform: scale(1); opacity: 1; }}
+                    50% {{ transform: scale(1.35); opacity: 0.45; }}
                 }}
             </style>
         </head>
         <body>
-            <button id="micBtn" class="mic-button" onclick="handleMicClick()" title="Start Speaking">
-                <span id="micIcon">🎙️</span>
-                <span id="btnText">Speak</span>
+            <button id="micBtn" class="mic-btn" onclick="toggleRecording()" {"disabled" if not groq_ready else ""}>
+                <span id="micLabel">Speak Command</span>
             </button>
-            <button id="stopBtn" class="stop-button" onclick="handleStopClick()" title="Interrupt / Stop AI Speech">
-                <span>⏹️</span>
-                <span>Stop Voice</span>
-            </button>
-            <div class="status-badge">
-                <span id="recDot" class="recording-indicator"></span>
-                <span id="statusLabel">Click mic or type commands</span>
+            <button id="stopBtn" class="stop-btn" onclick="manualStop()">Stop</button>
+            <div class="status">
+                <span id="recDot" class="meter"></span>
+                <span id="statusText">Click Speak — auto-stops when you pause</span>
             </div>
 
             <script>
-                let recognition = null;
-                let isListening = false;
+                let mediaRecorder = null;
+                let audioStream = null;
+                let audioCtx = null;
+                let vadTimer = null;
+                let maxTimer = null;
+                let chunks = [];
+                let isRecording = false;
+                let speechDetected = false;
+                let silenceStart = null;
 
                 function stopAllSpeech() {{
                     try {{
-                        if ('speechSynthesis' in window) {{
-                            window.speechSynthesis.cancel();
-                        }}
-                        if (window.parent && 'speechSynthesis' in window.parent) {{
-                            window.parent.speechSynthesis.cancel();
-                        }}
-                    }} catch(e) {{}}
+                        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+                        if (window.parent && 'speechSynthesis' in window.parent) window.parent.speechSynthesis.cancel();
+                    }} catch (e) {{}}
                 }}
 
-                function handleStopClick() {{
-                    stopAllSpeech();
-                    const lbl = document.getElementById('statusLabel');
-                    if (lbl) lbl.innerText = 'Voice stopped';
-                }}
-
-                if ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window) {{
-                    const SpeechRecognitionClass = window.SpeechRecognition || window.webkitSpeechRecognition;
-                    recognition = new SpeechRecognitionClass();
-                    recognition.continuous = false;
-                    recognition.interimResults = false;
-                    recognition.lang = '{lang_code}';
-
-                    recognition.onstart = function() {{
-                        isListening = true;
-                        document.getElementById('micBtn').classList.add('listening');
-                        document.getElementById('btnText').innerText = 'Listening...';
-                        document.getElementById('recDot').style.display = 'inline-block';
-                        document.getElementById('statusLabel').innerText = 'Listening in {lang_label}...';
-                    }};
-
-                    recognition.onresult = function(event) {{
-                        const transcript = event.results[0][0].transcript.trim();
-                        document.getElementById('statusLabel').innerText = 'Captured: "' + transcript + '"';
-                        resetMicUI();
-                        
-                        // Inject transcript into Streamlit's Chat Input textarea and submit
-                        try {{
-                            const parentDoc = window.parent.document;
-                            const chatTextarea = parentDoc.querySelector('textarea[data-testid="stChatInputTextArea"]');
-                            if (chatTextarea) {{
-                                const nativeSetter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, "value")?.set || 
-                                                     Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
-                                
-                                if (nativeSetter) {{
-                                    nativeSetter.call(chatTextarea, transcript);
-                                }} else {{
-                                    chatTextarea.value = transcript;
-                                }}
-                                
-                                chatTextarea.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                                chatTextarea.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                                
-                                setTimeout(() => {{
-                                    const sendBtn = parentDoc.querySelector('button[data-testid="stChatInputSubmitButton"]');
-                                    if (sendBtn) {{
-                                        sendBtn.removeAttribute('disabled');
-                                        sendBtn.click();
-                                    }}
-                                    chatTextarea.dispatchEvent(new KeyboardEvent('keydown', {{
-                                        key: 'Enter',
-                                        code: 'Enter',
-                                        keyCode: 13,
-                                        which: 13,
-                                        bubbles: true,
-                                        cancelable: true
-                                    }}));
-                                }}, 300);
-                            }}
-                        }} catch (err) {{
-                            console.log("Could not auto-submit to chat input:", err);
-                        }}
-                    }};
-
-                    recognition.onerror = function(event) {{
-                        isListening = false;
-                        resetMicUI();
-                        document.getElementById('statusLabel').innerText = '⚠️ Error: ' + event.error;
-                    }};
-
-                    recognition.onend = function() {{
-                        isListening = false;
-                        resetMicUI();
-                    }};
-                }} else {{
-                    document.getElementById('statusLabel').innerText = '⚠️ Speech Recognition API not supported in this browser. Please use Chrome/Edge.';
-                }}
-
-                function resetMicUI() {{
-                    document.getElementById('micBtn').classList.remove('listening');
-                    document.getElementById('btnText').innerText = 'Speak';
-                    document.getElementById('recDot').style.display = 'none';
-                }}
-
-                function handleMicClick() {{
-                    // Auto-interrupt any active speech when user initiates microphone
-                    stopAllSpeech();
-                    if (!recognition) return;
-                    if (isListening) {{
-                        recognition.stop();
+                function setUI(recording, msg) {{
+                    const btn = document.getElementById('micBtn');
+                    const lbl = document.getElementById('micLabel');
+                    const dot = document.getElementById('recDot');
+                    const st = document.getElementById('statusText');
+                    if (recording) {{
+                        btn.classList.add('listening');
+                        lbl.innerText = 'Listening...';
+                        dot.style.display = 'inline-block';
                     }} else {{
-                        recognition.lang = '{lang_code}';
-                        try {{
-                            recognition.start();
-                        }} catch(e) {{
-                            console.log("Recognition start error:", e);
-                        }}
+                        btn.classList.remove('listening');
+                        lbl.innerText = 'Speak Command';
+                        dot.style.display = 'none';
+                    }}
+                    if (msg) st.innerText = msg;
+                }}
+
+                function cleanupAudio() {{
+                    if (vadTimer) {{ clearInterval(vadTimer); vadTimer = null; }}
+                    if (maxTimer) {{ clearTimeout(maxTimer); maxTimer = null; }}
+                    if (audioCtx) {{
+                        try {{ audioCtx.close(); }} catch (e) {{}}
+                        audioCtx = null;
+                    }}
+                    if (audioStream) {{
+                        audioStream.getTracks().forEach(t => t.stop());
+                        audioStream = null;
                     }}
                 }}
 
-                // Automatically cancel speech when user interacts with chat input
-                try {{
-                    if (window.parent) {{
-                        window.parent.addEventListener('keydown', function(e) {{
-                            if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) {{
-                                stopAllSpeech();
+                function submitToChat(text) {{
+                    try {{
+                        const parentDoc = window.parent.document;
+                        const chatTextarea = parentDoc.querySelector('textarea[data-testid="stChatInputTextArea"]');
+                        if (!chatTextarea) return;
+                        const nativeSetter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, "value")?.set ||
+                                             Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")?.set;
+                        if (nativeSetter) nativeSetter.call(chatTextarea, text);
+                        else chatTextarea.value = text;
+
+                        chatTextarea.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                        chatTextarea.dispatchEvent(new Event('change', {{ bubbles: true }}));
+
+                        setTimeout(() => {{
+                            const sendBtn = parentDoc.querySelector('button[data-testid="stChatInputSubmitButton"]');
+                            if (sendBtn) {{
+                                sendBtn.removeAttribute('disabled');
+                                sendBtn.click();
                             }}
-                        }});
+                        }}, 150);
+                    }} catch (err) {{
+                        console.error("Submit error:", err);
                     }}
-                }} catch(e) {{}}
+                }}
+
+                async function finishAndTranscribe() {{
+                    if (!mediaRecorder || mediaRecorder.state === 'inactive') return;
+                    isRecording = false;
+                    setUI(false, 'Transcribing with Groq Whisper...');
+                    mediaRecorder.stop();
+                }}
+
+                function manualStop() {{
+                    stopAllSpeech();
+                    if (isRecording) {{
+                        finishAndTranscribe();
+                    }} else {{
+                        setUI(false, 'Stopped');
+                    }}
+                }}
+
+                async function toggleRecording() {{
+                    stopAllSpeech();
+                    if (isRecording) {{
+                        finishAndTranscribe();
+                        return;
+                    }}
+                    try {{
+                        audioStream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+                        chunks = [];
+                        speechDetected = false;
+                        silenceStart = null;
+
+                        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+                            ? 'audio/webm;codecs=opus'
+                            : 'audio/webm';
+                        mediaRecorder = new MediaRecorder(audioStream, {{ mimeType }});
+
+                        mediaRecorder.ondataavailable = (e) => {{
+                            if (e.data && e.data.size > 0) chunks.push(e.data);
+                        }};
+
+                        mediaRecorder.onstop = async () => {{
+                            cleanupAudio();
+                            const blob = new Blob(chunks, {{ type: mimeType }});
+                            if (blob.size < 800) {{
+                                setUI(false, 'No speech detected. Try again.');
+                                return;
+                            }}
+                            try {{
+                                const form = new FormData();
+                                form.append('file', blob, 'voice_command.webm');
+                                form.append('lang', '{lang_code}');
+                                const resp = await fetch('http://127.0.0.1:8000/api/transcribe', {{
+                                    method: 'POST',
+                                    body: form,
+                                }});
+                                const data = await resp.json();
+                                if (!resp.ok) {{
+                                    setUI(false, data.detail || 'Transcription failed');
+                                    return;
+                                }}
+                                const txt = (data.text || '').trim();
+                                if (txt) {{
+                                    setUI(false, 'Heard: "' + txt + '"');
+                                    submitToChat(txt);
+                                }} else {{
+                                    setUI(false, 'No speech recognized.');
+                                }}
+                            }} catch (err) {{
+                                setUI(false, 'API unreachable (start with run_app.py)');
+                            }}
+                        }};
+
+                        // Web Audio API Silence Detection (auto-stop ~1.5s after speech ends)
+                        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                        const source = audioCtx.createMediaStreamSource(audioStream);
+                        const analyser = audioCtx.createAnalyser();
+                        analyser.fftSize = 1024;
+                        source.connect(analyser);
+                        const dataArray = new Uint8Array(analyser.fftSize);
+
+                        isRecording = true;
+                        mediaRecorder.start(200);
+                        setUI(true, 'Listening... will auto-stop on pause');
+
+                        const startTime = Date.now();
+                        vadTimer = setInterval(() => {{
+                            if (!isRecording) return;
+                            analyser.getByteTimeDomainData(dataArray);
+                            let sumSq = 0;
+                            for (let i = 0; i < dataArray.length; i++) {{
+                                const v = (dataArray[i] - 128) / 128.0;
+                                sumSq += v * v;
+                            }}
+                            const rms = Math.sqrt(sumSq / dataArray.length);
+                            const now = Date.now();
+
+                            if (rms > 0.022) {{
+                                speechDetected = true;
+                                silenceStart = null;
+                            }} else if (speechDetected) {{
+                                if (!silenceStart) silenceStart = now;
+                                else if (now - silenceStart > 1500) {{
+                                    finishAndTranscribe();
+                                }}
+                            }} else if (now - startTime > 6000) {{
+                                // No speech started within 6s
+                                finishAndTranscribe();
+                            }}
+                        }}, 120);
+
+                        // Hard cap at 15s
+                        maxTimer = setTimeout(() => {{
+                            if (isRecording) finishAndTranscribe();
+                        }}, 15000);
+                    }} catch (err) {{
+                        cleanupAudio();
+                        setUI(false, 'Mic blocked or unavailable. Allow mic in browser.');
+                    }}
+                }}
             </script>
         </body>
         </html>
         """
-        _safe_html_render(mic_component_html, height=44)
+        _safe_html_render(mic_html, height=46)
+
+    return None
 
 
 def _safe_html_render(html_content: str, height: int = 0):
     """Safe HTML / component renderer across Streamlit versions."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        components.html(html_content, height=height)
+        if hasattr(st, "iframe"):
+            st.iframe(html_content, height=max(1, height) if height > 0 else 1)
+        else:
+            components.html(html_content, height=height)
 
 
 def sanitize_text_for_speech(text: str) -> str:
@@ -309,52 +428,37 @@ def sanitize_text_for_speech(text: str) -> str:
         return ""
 
     t = str(text)
-
-    # 1. Remove Markdown URLs and Links [text](url) -> text, and raw http urls
     t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
     t = re.sub(r"https?://\S+", "", t)
-
-    # 2. Remove code blocks and inline code backticks
     t = re.sub(r"```[\s\S]*?```", "", t)
     t = re.sub(r"`([^`]+)`", r"\1", t)
-
-    # 3. Replace semicolons, colons, and pipes with natural pause commas or spaces
     t = re.sub(r";", ", ", t)
     t = re.sub(r"\s*:\s*", ", ", t)
     t = re.sub(r"\|", ", ", t)
-
-    # 4. Remove common ASCII emoticons (e.g., :), :D, :-), ;), <3)
     t = re.sub(r"(?:\s|^)(?:[:;=8][\-o\*\']?[)\]\(\[dDpP/\:\}\{@\|\\]|<3)(?:\s|$)", " ", t)
-
-    # 5. Remove Markdown markers (#, *, _, ~, >, `) and list bullets (-, •, +)
     t = re.sub(r"^[#\s\*\->•–+]+", "", t, flags=re.MULTILINE)
     t = re.sub(r"[\*\_~`#>•–—]", " ", t)
 
-    # 6. Filter out all Unicode emojis, symbols, and dingbats using unicodedata
     clean_chars = []
     for char in t:
         cat = unicodedata.category(char)
-        # Keep letters (L*), numbers (N*), spaces (Z*), and standard spoken punctuation
         if cat.startswith(("L", "N", "Z")) or char in " .,?!$%-":
             clean_chars.append(char)
         else:
             clean_chars.append(" ")
     t = "".join(clean_chars)
 
-    # 7. Clean up multiple punctuation and normalize spaces
     t = re.sub(r"\s*,\s*", ", ", t)
     t = re.sub(r",(\s*,)+", ",", t)
     t = re.sub(r"\s*\.\s*", ". ", t)
     t = re.sub(r"\.(\s*\.)+", ".", t)
     t = re.sub(r"\s+", " ", t).strip()
-
     return t
 
 
 def render_tts_speaker(text_to_speak: str):
     """
     Speaks the assistant's confirmation and smart suggestions aloud using browser Text-to-Speech.
-    Automatically strips markdown markup, links, emojis, and punctuation names for natural pronunciation.
     """
     if not text_to_speak or not st.session_state.get("tts_enabled", True):
         return
@@ -362,11 +466,8 @@ def render_tts_speaker(text_to_speak: str):
     clean_text = sanitize_text_for_speech(text_to_speak)
     if not clean_text:
         return
-    
-    # Escape quotes and backslashes for safe JavaScript injection
-    js_safe_text = clean_text.replace("\\", "\\\\").replace('"', '\\"').replace("'", "\\'")
 
-    # Pick speech synthesis language code based on session state
+    js_safe_text = clean_text.replace("\\", "\\\\").replace('"', '\\"').replace("'", "\\'")
     tts_lang = st.session_state.get("selected_voice_lang", "en-US")
 
     tts_html = f"""
@@ -375,12 +476,8 @@ def render_tts_speaker(text_to_speak: str):
     <body>
         <script>
             try {{
-                if ('speechSynthesis' in window) {{
-                    window.speechSynthesis.cancel();
-                }}
-                if (window.parent && 'speechSynthesis' in window.parent) {{
-                    window.parent.speechSynthesis.cancel();
-                }}
+                if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+                if (window.parent && 'speechSynthesis' in window.parent) window.parent.speechSynthesis.cancel();
                 const utterance = new SpeechSynthesisUtterance("{js_safe_text}");
                 utterance.lang = "{tts_lang}";
                 utterance.rate = 1.05;

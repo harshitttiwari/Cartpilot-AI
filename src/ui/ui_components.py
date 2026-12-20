@@ -81,7 +81,7 @@ def render_chat_interface(container):
         if not st.session_state.chat_history:
             st.session_state.chat_history.append({
                 "role": "assistant",
-                "content": "👋 **Hello!** What groceries would you like to add to your list today? *(e.g., \"Add 2 milk and bread\")*",
+                "content": "Welcome to Cartpilot. Tell me what you need for your kitchen today — for example, *\"Add 2 milk and sourdough bread\"*.",
             })
 
         if "interest_score" not in st.session_state:
@@ -93,20 +93,30 @@ def render_chat_interface(container):
         if "query_log" not in st.session_state:
             st.session_state.query_log = []
 
-        # 1. Voice Controller Bar (Mic Button + Language Selector + TTS Switch)
-        render_voice_controller()
+        # 1. Voice Controller Bar (Auto-Stop Groq Whisper Mic + Language + Read Aloud)
+        voice_prompt = render_voice_controller()
 
-        # 2. Scrollable Chat History Container (Fills viewport cleanly)
-        chat_history_container = st.container(height=450)
+        # 2. Scrollable Chat History Container
+        chat_history_container = st.container(height=440)
         with chat_history_container:
             for msg in st.session_state.chat_history[-50:]:
-                avatar_icon = "🤖" if msg["role"] == "assistant" else "👤"
-                with st.chat_message(msg["role"], avatar=avatar_icon):
+                with st.chat_message(msg["role"]):
                     role_marker = f"<span class='role-marker-{msg['role']}' style='display:none'></span>"
                     st.markdown(role_marker + msg["content"], unsafe_allow_html=True)
 
-        # 3. Chat Input Box (Voice injects directly here)
-        if prompt := st.chat_input("Speak or type grocery commands..."):
+        # Quick-tap starter prompts
+        q1, q2, q3 = st.columns(3)
+        quick_prompt = None
+        if q1.button("Add milk & bread", width="stretch", key="qp_milk_bread"):
+            quick_prompt = "Add 2 milk and bread"
+        if q2.button("Organic fruits", width="stretch", key="qp_fruits"):
+            quick_prompt = "Show organic fruits"
+        if q3.button("View basket", width="stretch", key="qp_cart"):
+            quick_prompt = "Show my cart"
+
+        # 3. Chat Input Box
+        text_prompt = st.chat_input("Type or click Speak Command above...")
+        if prompt := (voice_prompt or quick_prompt or text_prompt):
             lang = st.session_state.get("selected_voice_lang", "en-IN")
             log_voice_command(lang, prompt)
             record_turn("user", prompt)
@@ -164,8 +174,8 @@ def render_chat_interface(container):
                                 for qw in q_words
                             ) if q_words else False
 
-                            # Accept if direct keyword match exists OR semantic distance is confident (dist <= 0.74)
-                            if has_direct_match or dist <= 0.74:
+                            # Accept if direct keyword match exists OR semantic distance is very confident (dist <= 0.45)
+                            if has_direct_match or dist <= 0.45:
                                 res = add_item_to_cart(best_match, quantity=qty)
                                 added_summaries.append(f"**{qty}x {best_match['name']}** ({best_match.get('unit', '')})")
                                 all_suggestions.extend(res.get("smart_suggestions", []))
@@ -198,6 +208,7 @@ def render_chat_interface(container):
                         # If user also said "and checkout" / "place order", finalize immediately!
                         if any(w in prompt.lower() for w in ["checkout", "check out", "place order", "order now", "order kar do", "final order"]):
                             response += f"\n\n🎉 **Order Placed Successfully!**\n\nYour shopping list of **{total_count} items** totaling **\\${total:.2f}** has been confirmed for delivery."
+                            clear_cart()
                         elif all_suggestions:
                             # Unique suggestions
                             seen_sug = set()
@@ -259,8 +270,8 @@ def render_chat_interface(container):
             st.session_state.chat_history.append({"role": "assistant", "content": response})
             st.session_state.interest_history.append(st.session_state.interest_score)
             
-            # Read aloud via TTS if enabled
-            render_tts_speaker(response)
+            # Queue TTS to speak *after* st.rerun() so the iframe isn't destroyed mid-speech
+            st.session_state.pending_tts_text = response
 
             st.session_state.query_log.append({
                 "timestamp": datetime.now().strftime("%H:%M:%S"),
@@ -273,6 +284,10 @@ def render_chat_interface(container):
 
             st.rerun()
 
+        # Speak queued reply after rerun completes
+        if pending_tts := st.session_state.pop("pending_tts_text", None):
+            render_tts_speaker(pending_tts)
+
 
 # ----------------- Hybrid Search -----------------
 
@@ -283,13 +298,18 @@ def _hybrid_search(prompt, top_k=10, parsed_intent=None):
         else None
     )
 
+    has_price_filter = bool(
+        parsed_intent and (parsed_intent.max_price is not None or parsed_intent.min_price is not None)
+    )
+    fetch_k = max(top_k * 5, 50) if has_price_filter else top_k
+
     log_embedding_generated(prompt, dim=384)
     query_embedding = st.session_state.embedder.encode(
         [prompt], show_progress_bar=False
     ).tolist()
     vector_results = st.session_state.collection.query(
         query_embeddings=query_embedding,
-        n_results=top_k,
+        n_results=fetch_k,
         include=["metadatas", "distances"],
     )
 
@@ -305,7 +325,7 @@ def _hybrid_search(prompt, top_k=10, parsed_intent=None):
                 search_tokens.append(clean_tok + "s")
 
     bm25_scores = st.session_state.bm25.get_scores(search_tokens if search_tokens else prompt.lower().split())
-    bm25_ranked = sorted(enumerate(bm25_scores), key=lambda item: item[1], reverse=True)[:top_k]
+    bm25_ranked = sorted(enumerate(bm25_scores), key=lambda item: item[1], reverse=True)[:fetch_k]
 
     combined = {}
     vector_metadatas = vector_results.get("metadatas", [[]])[0]
@@ -338,6 +358,7 @@ def _hybrid_search(prompt, top_k=10, parsed_intent=None):
     if parsed_intent and parsed_intent.min_price is not None:
         ranked_items = [it for it in ranked_items if float(it["metadata"].get("price", 0.0)) >= parsed_intent.min_price]
 
+    ranked_items = ranked_items[:top_k]
     top_score = ranked_items[0]["score"] if ranked_items else 0.0
     log_vector_search(prompt, len(ranked_items), top_score)
 
@@ -363,13 +384,18 @@ def _render_sparkline_svg(history: list) -> str:
         y = int(height - ((val - min_v) / v_range) * (height - 6) - 3)
         points.append(f"{x},{y}")
     pts_str = " ".join(points)
+    is_dark = st.session_state.get("dark_mode", False)
+    box_bg = "#212723" if is_dark else "#FAF7F2"
+    box_border = "#2A312D" if is_dark else "#EBE4DA"
+    lbl_color = "#9AA39C" if is_dark else "#7A7368"
+    green_color = "#5EB079" if is_dark else "#2E6F40"
     return f"""
-    <div style="margin-top:6px; background:rgba(255,255,255,0.02); border-radius:6px; padding:4px 8px;">
-        <div style="display:flex; justify-content:space-between; font-size:0.7rem; color:#8E8EA0; margin-bottom:2px;">
-            <span>Trend</span><span>{recent[-1]}%</span>
+    <div style="margin-top:6px; background:{box_bg}; border:1px solid {box_border}; border-radius:8px; padding:6px 10px;">
+        <div style="display:flex; justify-content:space-between; font-size:0.72rem; color:{lbl_color}; margin-bottom:3px;">
+            <span>Session trend</span><span style="font-variant-numeric:tabular-nums; font-weight:600; color:{green_color};">{recent[-1]}%</span>
         </div>
-        <svg viewBox="0 0 {width} {height}" style="width:100%; height:26px; overflow:visible;">
-            <polyline fill="none" stroke="#FF4B4B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="{pts_str}" />
+        <svg viewBox="0 0 {width} {height}" style="width:100%; height:28px; overflow:visible;">
+            <polyline fill="none" stroke="{green_color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="{pts_str}" />
         </svg>
     </div>
     """
@@ -381,16 +407,74 @@ def render_analytics_sidebar(container):
     total_count = get_cart_items_count()
     aisles = get_cart_by_aisles()
 
-    # 1. Compact Live Telemetry & Engagement
+    is_dark = st.session_state.get("dark_mode", False)
+    ink = "#F3F1EC" if is_dark else "#1F1D1A"
+    body_ink = "#DDD9D0" if is_dark else "#2D2A26"
+    muted_ink = "#9AA39C" if is_dark else "#7A7368"
+    accent = "#D96B43" if is_dark else "#C85A32"
+    green = "#5EB079" if is_dark else "#2E6F40"
+    pill_bg = "rgba(94,176,121,0.14)" if is_dark else "#EAF3EC"
+    pill_border = "rgba(94,176,121,0.35)" if is_dark else "#CDE2D2"
+    dash_border = "#2A312D" if is_dark else "#EFE9DF"
+    tag_bg = "#271E1A" if is_dark else "#FDF3EE"
+    tag_border = "#5A382A" if is_dark else "#F2D7CA"
+    lat_bg = "#212723" if is_dark else "#FAF7F2"
+    lat_border = "#2A312D" if is_dark else "#E6DFD5"
+    score_lbl = "#C8C5BE" if is_dark else "#4A463F"
+
+    # 1. Market Basket Receipt Card
     st.markdown(
-        """
-        <div style="font-size:0.85rem; font-weight:700; color:#E0E0E0; margin-bottom:4px; display:flex; align-items:center; gap:6px;">
-            ⚡ <span>Live Telemetry & Engagement</span>
+        f"""
+        <div style="font-size:0.98rem; font-weight:700; color:{ink}; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
+            <span>Market Basket</span>
+            <span style="font-size:0.78rem; color:{green}; background:{pill_bg}; border:1px solid {pill_border}; padding:2px 10px; border-radius:999px; font-variant-numeric:tabular-nums;">{total_count} items · ${total:.2f}</span>
         </div>
         """,
         unsafe_allow_html=True
     )
+
     with st.container(border=True):
+        if total_count == 0:
+            st.markdown(
+                f"<div style='padding:12px 4px; color:{muted_ink}; font-size:0.86rem; line-height:1.5;'>"
+                "Your basket is empty. Use <b>Speak Command</b> or type an item to begin your order."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            for aisle, items in aisles.items():
+                st.markdown(
+                    f"<div style='font-size:0.68rem; font-weight:700; letter-spacing:0.07em; color:{accent}; margin-top:8px; margin-bottom:3px;'>{aisle.upper()}</div>",
+                    unsafe_allow_html=True,
+                )
+                for it in items:
+                    st.markdown(
+                        f"""
+                        <div style="display:flex; justify-content:space-between; align-items:flex-start; font-size:0.83rem; padding:4px 0; color:{body_ink}; gap:8px; border-bottom:1px dashed {dash_border};">
+                            <div style="line-height:1.35;"><b>{it['quantity']}×</b> {it['name']} <span style="color:{muted_ink}; font-size:0.74rem;">({it['unit']})</span></div>
+                            <div style="font-weight:600; color:{ink}; white-space:nowrap; font-variant-numeric:tabular-nums;">${it['subtotal']:.2f}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+            st.markdown("<div style='margin-top:10px;'></div>", unsafe_allow_html=True)
+            bcol1, bcol2 = st.columns(2)
+            with bcol1:
+                if st.button("Clear", width="stretch", key="sb_clear_cart_btn"):
+                    clear_cart()
+                    st.rerun()
+            with bcol2:
+                if st.button("Checkout", type="primary", width="stretch", key="sb_checkout_cart_btn"):
+                    confirm_msg = build_order_confirmation_message("CHECKOUT")
+                    st.session_state.chat_history.append({"role": "assistant", "content": confirm_msg})
+                    clear_cart()
+                    st.balloons()
+                    st.success(f"Order confirmed · ${total:.2f}")
+                    st.rerun()
+
+    # 2. Sentiment & Intent Score Card
+    with st.expander("Sentiment & Intent", expanded=True):
         if st.session_state.query_log:
             latest = st.session_state.query_log[-1]
             q_text = latest['user_query']
@@ -398,87 +482,28 @@ def render_analytics_sidebar(container):
             lat = latest.get('duration_ms', 0)
             st.markdown(
                 f"""
-                <div style="font-size:0.8rem; margin-bottom:6px; line-height:1.3;">
-                    <div style="color:#FAFAFA; font-weight:600; word-break:break-word;">
-                        💬 <i>"{q_text}"</i>
-                    </div>
-                    <div style="display:flex; gap:6px; margin-top:4px;">
-                        <span style="background:rgba(255,75,75,0.15); color:#FF6B6B; font-size:0.68rem; padding:1px 6px; border-radius:4px; font-weight:600;">{act}</span>
-                        <span style="background:rgba(255,255,255,0.06); color:#A0A0A0; font-size:0.68rem; padding:1px 6px; border-radius:4px;">⏱️ {lat}ms</span>
+                <div style="font-size:0.8rem; margin-bottom:8px; line-height:1.35;">
+                    <div style="color:{ink}; font-weight:500; word-break:break-word;">"{q_text}"</div>
+                    <div style="display:flex; gap:6px; margin-top:5px;">
+                        <span style="background:{tag_bg}; color:{accent}; border:1px solid {tag_border}; font-size:0.68rem; padding:1px 7px; border-radius:4px; font-weight:600;">{act}</span>
+                        <span style="background:{lat_bg}; color:{muted_ink}; border:1px solid {lat_border}; font-size:0.68rem; padding:1px 7px; border-radius:4px; font-variant-numeric:tabular-nums;">{lat} ms</span>
                     </div>
                 </div>
                 """,
-                unsafe_allow_html=True
+                unsafe_allow_html=True,
             )
 
         score = st.session_state.interest_score
         st.markdown(
             f"""
-            <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.78rem; font-weight:600; color:#CCCCCC; margin-bottom:3px;">
-                <span>Engagement</span>
-                <span style="color:#00E676; font-weight:700;">{score}%</span>
+            <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.8rem; font-weight:600; color:{score_lbl}; margin-bottom:4px;">
+                <span>Sentiment / Intent Score</span>
+                <span style="color:{green}; font-weight:700; font-variant-numeric:tabular-nums;">{score}%</span>
             </div>
             """,
-            unsafe_allow_html=True
+            unsafe_allow_html=True,
         )
         st.progress(max(0.0, min(1.0, score / 100.0)))
-        
-        # Render ultra-slim sparkline trend
+
         if len(st.session_state.interest_history) > 1:
             st.markdown(_render_sparkline_svg(st.session_state.interest_history), unsafe_allow_html=True)
-
-    # 2. Compact Live Shopping Cart
-    st.markdown(
-        f"""
-        <div style="font-size:0.85rem; font-weight:700; color:#E0E0E0; margin-top:8px; margin-bottom:4px; display:flex; justify-content:space-between; align-items:center;">
-            <span>🛒 Live Cart</span>
-            <span style="font-size:0.75rem; color:#00E676; background:rgba(0,230,118,0.12); padding:1px 8px; border-radius:10px;">{total_count} items • ${total:.2f}</span>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-    
-    if total_count == 0:
-        st.caption("Your cart is empty. Speak or type to add items!")
-    else:
-        with st.container(border=True):
-            for aisle, items in aisles.items():
-                st.markdown(f"<div style='font-size:0.72rem; font-weight:700; color:#FF9800; margin-top:4px; margin-bottom:2px;'>📍 {aisle.upper()}</div>", unsafe_allow_html=True)
-                for it in items:
-                    st.markdown(
-                        f"""
-                        <div style="display:flex; justify-content:space-between; align-items:flex-start; font-size:0.78rem; padding:3px 0; color:#EEEEEE; gap:8px;">
-                            <div style="line-height:1.25;">• <b>{it['quantity']}x</b> {it['name']} <span style="color:#888; font-size:0.7rem;">({it['unit']})</span></div>
-                            <div style="font-weight:600; color:#FAFAFA; white-space:nowrap;">${it['subtotal']:.2f}</div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True
-                    )
-
-            st.markdown("<div style='margin-top:6px;'></div>", unsafe_allow_html=True)
-            bcol1, bcol2 = st.columns(2)
-            with bcol1:
-                if st.button("🧹 Clear", width="stretch", key="sb_clear_cart_btn"):
-                    clear_cart()
-                    st.rerun()
-            with bcol2:
-                if st.button("🎉 Checkout", type="primary", width="stretch", key="sb_checkout_cart_btn"):
-                    st.balloons()
-                    st.success(f"Total: ${total:.2f}")
-
-
-def render_admin_panel():
-    with st.expander("⚙️ Catalog Manager & Admin", expanded=False):
-        analysis = st.session_state.get("df_analysis")
-        if analysis:
-            st.write(f"Total Products: `{analysis['processed_rows']}` across 5 Aisles")
-            if analysis.get("categories"):
-                st.json(analysis["categories"])
-
-        df = st.data_editor(st.session_state.df, num_rows="dynamic", width="stretch")
-        if st.button("💾 Save Catalog to CSV"):
-            try:
-                df.to_csv(DATA_FILE_PATH, index=False)
-                st.success("Catalog changes saved successfully!")
-            except Exception as e:
-                st.error(f"Save failed: {e}")

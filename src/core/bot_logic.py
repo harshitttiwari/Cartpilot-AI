@@ -87,7 +87,6 @@ class _DualProviderAdapter:
                 self.gemini_model,
                 "gemini-2.5-flash-lite",
                 "gemini-2.5-flash",
-                "gemini-1.5-flash",
                 "gemini-2.0-flash",
             ]
             seen_gemini = set()
@@ -104,18 +103,23 @@ class _DualProviderAdapter:
                     return SimpleNamespace(content=getattr(response, "text", ""))
                 except Exception as e:
                     error_str = str(e)
+                    if "api key not valid" in error_str.lower() or "api_key_invalid" in error_str.lower():
+                        log_llm_failover("Gemini Flash", "Groq", "Invalid Gemini API key — disabling Gemini for session")
+                        self.gemini_client = None
+                        break
                     if _is_quota_error(error_str):
                         log_llm_failover("Gemini Flash", "Groq Llama", "Quota Exceeded (429)")
+                    else:
+                        log_llm_failover("Gemini Flash", "Groq Llama", f"{type(e).__name__}: {error_str[:120]}")
                     continue
 
         # 2. Try Groq fast fallback models
         if self.groq_client:
             groq_models = [
+                "openai/gpt-oss-120b",
                 self.groq_model,
                 "llama-3.3-70b-versatile",
                 "llama-3.1-8b-instant",
-                "mixtral-8x7b-32768",
-                "openai/gpt-oss-120b",
             ]
             # Deduplicate while preserving priority order
             seen_groq = set()
@@ -133,7 +137,8 @@ class _DualProviderAdapter:
                     text = completion.choices[0].message.content or ""
                     if text:
                         return SimpleNamespace(content=text)
-                except Exception:
+                except Exception as e:
+                    log_llm_failover(f"Groq ({q_model})", "Next Fallback", f"{type(e).__name__}: {str(e)[:120]}")
                     continue
 
         raise RuntimeError("LLM services temporarily unavailable. Please try again.")
@@ -216,14 +221,17 @@ Conversational Reasoning & STT Acoustic Correction Rules:
 3. Compound Add + Remove Commands:
    - If the user asks to remove one item AND add another (e.g. "take the milk out of my cart... but add two packet of butter"):
      Set "action": "ADD_TO_CART", "items": [{{"item_name": "butter", "quantity": 2}}], "remove_items": ["milk"].
-4. "REMOVE_ITEM": User wants to remove, delete, or cancel an item.
-   - Contextual Removal: If the user says "remove milk from my card", match against CURRENT CART CONTEXT and set "cleaned_search_query" to the exact matching cart item name.
+4. "REMOVE_ITEM": User wants to remove, delete, or cancel one or more items.
+   - Contextual Removal: If the user says "remove milk from my card", match against CURRENT CART CONTEXT and set "cleaned_search_query" to the exact matching cart item name (and list it in "remove_items").
+   - Exclusion Removal ("remove everything except X" / "keep only X"): Put ALL items from CURRENT CART CONTEXT EXCEPT X into "remove_items", and keep X untouched.
    - Confirmation: If the user says "yes remove", "yes", "remove it", "sure hata do", set action: "REMOVE_ITEM" with target_reference: "it".
-5. "CLEAR_CART": User wants to empty or clear list ("Clear my cart", "Empty list", "cancel my order", "Sab saaf kar do", "Cart se sab hata do").
-6. "VIEW_CART": User asks to see their cart ("Show my list", "What is in my cart?", "Show my updated card", "Mera cart dikhao").
-7. "CHECKOUT": User wants to finalize or place order ("Checkout", "Place order", "Order now", "Pay", "place order now").
-8. "VIEW_MENU": Browsing or discovering ("Show organic fruits", "Show vegan snacks and green tea").
-9. "GENERAL": Greetings, cooking advice, questions ("What is the best way to keep avocados from turning brown?"). If user is asking a general question, DO NOT extract items into "items" unless they explicitly ask to add/buy them.
+5. Accepting Smart Suggestions:
+   - If the user accepts or approves offered suggestions (e.g. "I like your suggestion", "add both", "add them", "sounds good", "yes add it"), set "action": "ADD_TO_CART", "target_reference": "both" (or "it" for a single item), and leave "items": [].
+6. "CLEAR_CART": ONLY when the user explicitly asks to empty or clear the entire list ("Clear my cart", "Empty list", "Sab saaf kar do", "Cart se sab hata do"). Never use CLEAR_CART for ambiguous single words like "Out".
+7. "VIEW_CART": User asks to see their cart ("Show my list", "What is in my cart?", "Show my updated card", "Mera cart dikhao").
+8. "CHECKOUT": User wants to finalize or place order ("Checkout", "Place order", "Order now", "Pay", "place order now").
+9. "VIEW_MENU": Browsing or discovering ("Show organic fruits", "Show vegan snacks and green tea").
+10. "GENERAL": Greetings, cooking advice, questions ("What is the best way to keep avocados from turning brown?"). If user is asking a general question, DO NOT extract items into "items" unless they explicitly ask to add/buy them.
 
 Translation:
 - Translate Hindi/Hinglish food items to standard English (doodh -> milk, chai patti -> tea, cheeni -> sugar, tamatar -> tomato, pyaj -> onion, atta -> flour, chawal -> rice, kela -> banana, seb -> apple).
@@ -233,35 +241,132 @@ User Message: "{user_text}"
 Return ONLY valid JSON with no extra commentary:
 """
     try:
+        if not llm:
+            raise RuntimeError("No LLM client initialized")
         response = llm.invoke(prompt)
         text = getattr(response, "content", "").strip()
         if text.startswith("```"):
             text = text.split("\n", 1)[-1].rsplit("\n", 1)[0].strip()
             if text.startswith("json"):
                 text = text[4:].strip()
+        if not text.startswith("{"):
+            match = re.search(r"\{[\s\S]*\}", text)
+            if match:
+                text = match.group(0)
         data = json.loads(text)
         intent = ParsedUserIntent(**data)
         log_intent_parsed(intent.action, intent.cleaned_search_query or user_text)
         return intent
     except Exception:
-        # Fallback heuristic
-        lowered = user_text.lower()
-        action = "GENERAL"
-        if any(w in lowered for w in ["add", "need", "buy", "put", "chahiye", "dalo", "jodo"]):
-            action = "ADD_TO_CART"
-        elif any(w in lowered for w in ["remove", "delete", "hatao", "cancel"]):
-            action = "REMOVE_ITEM"
-        elif any(w in lowered for w in ["cart", "list", "dikhao", "show"]):
-            action = "VIEW_CART"
-        elif any(w in lowered for w in ["checkout", "order", "place"]):
-            action = "CHECKOUT"
-
-        intent = ParsedUserIntent(
-            action=action,
-            cleaned_search_query=user_text,
-            items=[ItemSpec(item_name=user_text, quantity=1)] if action == "ADD_TO_CART" else []
-        )
+        intent = _fallback_parse_intent(user_text)
+        log_intent_parsed(intent.action, intent.cleaned_search_query or user_text)
         return intent
+
+
+_NUMBER_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5,
+}
+
+_FILLER_TOKENS = {
+    "add", "grab", "grabs", "get", "buy", "put", "need", "want", "please",
+    "i", "have", "said", "that", "there", "so", "to", "it", "the", "a", "an",
+    "some", "me", "my", "cart", "list", "man", "of", "packet", "packets",
+    "box", "boxes", "loaf", "loaves", "bottle", "bottles", "kg", "g", "cyan",
+    "chahiye", "dalo", "jodo", "karo", "kar", "do",
+}
+
+def _get_catalog_vocabulary() -> set:
+    """Dynamically builds known product/category tokens from the loaded catalog DataFrame."""
+    try:
+        df = st.session_state.get("df")
+        if df is not None and "name" in df.columns:
+            words = set()
+            for val in df["name"].dropna().astype(str):
+                words.update(re.findall(r"[a-zA-Z]{3,}", val.lower()))
+            return words
+    except Exception:
+        pass
+    return set()
+
+
+def _extract_fallback_items(user_text: str) -> List[ItemSpec]:
+    """Extracts one or more clean ItemSpec entries from a voice/text command without an LLM."""
+    # Split on conjunctions, commas, and repeated action verbs like 'grab' / 'add'
+    raw_chunks = re.split(r",|\b(?:and|aur|also|plus|grab|add)\b|&", user_text, flags=re.IGNORECASE)
+    items: List[ItemSpec] = []
+
+    for chunk in raw_chunks:
+        tokens = re.findall(r"[a-zA-Z0-9]+", chunk.lower())
+        if not tokens:
+            continue
+
+        # Strip leading filler/command words
+        while tokens and tokens[0] in _FILLER_TOKENS:
+            tokens.pop(0)
+        while tokens and tokens[-1] in _FILLER_TOKENS:
+            tokens.pop()
+
+        if not tokens:
+            continue
+
+        qty = 1
+        if tokens[0].isdigit():
+            qty = max(1, int(tokens[0]))
+            tokens.pop(0)
+        elif tokens[0] in _NUMBER_WORDS:
+            qty = _NUMBER_WORDS[tokens[0]]
+            tokens.pop(0)
+
+        # Strip any remaining filler words like "of" after quantity
+        while tokens and tokens[0] in _FILLER_TOKENS:
+            tokens.pop(0)
+
+        if not tokens:
+            continue
+
+        # If multiple catalog product nouns were spoken back-to-back without "and"
+        # (e.g. "apple banana pineapple"), split them using the dynamic catalog vocabulary.
+        catalog_vocab = _get_catalog_vocabulary()
+        catalog_hits = [t for t in tokens if t in catalog_vocab or (t.endswith("s") and t[:-1] in catalog_vocab)]
+        if len(tokens) >= 2 and len(catalog_hits) >= 2 and len(catalog_hits) == len(tokens):
+            for t in catalog_hits:
+                items.append(ItemSpec(item_name=t, quantity=qty))
+        else:
+            items.append(ItemSpec(item_name=" ".join(tokens), quantity=qty))
+
+    return items
+
+
+def _fallback_parse_intent(user_text: str) -> ParsedUserIntent:
+    """Deterministic NLP fallback when LLM services are unavailable."""
+    lowered = user_text.lower()
+    action = "GENERAL"
+
+    if any(w in lowered for w in ["clear", "empty", "sab saaf", "cancel my order"]):
+        action = "CLEAR_CART"
+    elif any(w in lowered for w in ["checkout", "check out", "place order", "order now"]):
+        action = "CHECKOUT"
+    elif any(w in lowered for w in ["remove", "delete", "hatao", "cancel"]):
+        action = "REMOVE_ITEM"
+    elif any(w in lowered for w in ["add", "need", "buy", "put", "grab", "chahiye", "dalo", "jodo"]):
+        action = "ADD_TO_CART"
+    elif any(w in lowered for w in ["cart", "list", "dikhao", "show my"]):
+        action = "VIEW_CART"
+    elif any(w in lowered for w in ["show", "menu", "browse", "find", "search"]):
+        action = "VIEW_MENU"
+
+    items = _extract_fallback_items(user_text) if action == "ADD_TO_CART" else []
+    if action == "ADD_TO_CART" and not items:
+        items = [ItemSpec(item_name=user_text, quantity=1)]
+
+    cleaned = ", ".join(it.item_name for it in items) if items else user_text
+    return ParsedUserIntent(
+        action=action,
+        cleaned_search_query=cleaned,
+        items=items,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +379,7 @@ def get_ai_response(llm, user_input, chat_history, context, memory_context=""):
     Never manages raw cart arithmetic — that is handled deterministically in session_memory.py.
     """
     if not llm:
-        return "The AI assistant is temporarily unavailable. Please try again in a moment."
+        return _fallback_ai_response(user_input, context)
 
     history_str = "\n".join(
         [f"{msg['role']}: {msg['content']}" for msg in chat_history]
@@ -291,6 +396,7 @@ Guidelines:
 4. Point out relevant dietary badges if applicable (e.g., [Gluten-Free], [Keto-Friendly], [Organic]).
 5. After presenting items, suggest smart complementary pairings (e.g. Bread with Butter/Jam; Pasta with Sauce).
 6. Do NOT hallucinate prices or invent items not present in the CONTEXT.
+7. NEVER claim you added, removed, or cleared items in the cart (do not write "Added to your cart" or a new cart total). Cart updates are handled separately by the system.
 
 {memory_context}
 
@@ -311,8 +417,41 @@ Respond as Cartpilot Assistant:
         if not content:
             return "Here are some popular supermarket items from our catalog! Let me know which ones you'd like to add."
         return _clean_response(content)
-    except Exception as e:
-        return f"I encountered a slight technical issue: {e}"
+    except Exception:
+        return _fallback_ai_response(user_input, context)
+
+
+def _fallback_ai_response(user_input: str, context: str) -> str:
+    """Provides a helpful, deterministic response when cloud LLM providers are unavailable."""
+    lowered = (user_input or "").lower()
+
+    if any(p in lowered for p in ["your name", "who are you", "what are you"]):
+        return (
+            "I'm **Cartpilot Assistant**, your grocery shopping assistant! "
+            "You can ask me to add items, remove items, view your cart, or search our catalog "
+            "*(e.g., \"Add 2 milk and bread\")*."
+        )
+
+    if any(p in lowered for p in ["issue", "problem", "error", "help", "what can you do"]):
+        return (
+            "Our cloud AI chat service is currently rate-limited or offline, so free-form chat is limited right now. "
+            "However, you can still add/remove groceries, view your cart, and check out normally! "
+            "Try saying *\"Add 2 milk and bread\"* or *\"Show my cart\"*."
+        )
+
+    catalog_lines = [line.strip() for line in (context or "").splitlines() if line.strip().startswith("• **")]
+    if catalog_lines:
+        items_preview = "\n".join(catalog_lines[:4])
+        return (
+            "Here are matching items from our catalog:\n\n"
+            f"{items_preview}\n\n"
+            "Say *\"Add [item name]\"* (or *\"Add the first one\"*) to add any of these to your list!"
+        )
+
+    return (
+        "I didn't quite catch that as a grocery command. "
+        "Try saying *\"Add 2 milk and bread\"*, *\"Show my cart\"*, or *\"Remove milk\"*."
+    )
 
 
 def _clean_response(response: str) -> str:
