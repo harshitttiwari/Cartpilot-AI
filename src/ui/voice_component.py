@@ -1,4 +1,5 @@
 # voice_component.py
+import base64
 import hashlib
 import os
 import re
@@ -90,10 +91,10 @@ def transcribe_audio_with_groq(
 
 def _get_transcribe_api_url() -> Optional[str]:
     """
-    Returns the backend /api/transcribe URL:
-    1. TRANSCRIBE_API_URL from env or Streamlit Secrets (for hosted deployments).
-    2. http://127.0.0.1:8000/api/transcribe if running locally and port 8000 is open.
-    3. None (falls back to secure Python-side st.audio_input).
+    Returns the backend /api/transcribe URL when available:
+    1. TRANSCRIBE_API_URL from env or Streamlit Secrets.
+    2. http://127.0.0.1:8000/api/transcribe when running locally with FastAPI.
+    3. None (uses the built-in hidden base64 bridge -> Python Groq Whisper).
     """
     configured = os.getenv("TRANSCRIBE_API_URL")
     if not configured:
@@ -125,13 +126,38 @@ def _is_local_transcribe_api_available() -> bool:
     return _get_transcribe_api_url() is not None
 
 
+def _decode_and_transcribe_bridge_payload(payload: str) -> Optional[str]:
+    """
+    Decodes 'nonce|lang|base64_audio' from the hidden offscreen bridge input
+    and transcribes it server-side with Groq Whisper.
+    """
+    if not payload or "|" not in payload:
+        return None
+    parts = payload.split("|", 2)
+    if len(parts) != 3:
+        return None
+    _, lang_code, b64_audio = parts
+    if not b64_audio:
+        return None
+    audio_bytes = base64.b64decode(b64_audio)
+    if len(audio_bytes) < 500:
+        return None
+    return transcribe_audio_with_groq(
+        audio_bytes=audio_bytes,
+        lang_code=lang_code or "en-IN",
+        filename="voice_command.webm",
+    )
+
+
 def render_voice_controller() -> Optional[str]:
     """
-    Renders the Groq Whisper voice controller above the chat area:
-    - Locally with run_app.py (FastAPI :8000 active): uses auto-stop MediaRecorder
-      with Web Audio API silence detection -> POST /api/transcribe.
-    - On Streamlit Community Cloud (or standalone streamlit run app.py): uses
-      native st.audio_input -> transcribe_audio_with_groq() directly in Python.
+    Renders the exact Speak Command + Stop + auto-stop status bar everywhere:
+    - Uses MediaRecorder + Web Audio API AnalyserNode to auto-stop ~1.5s after silence.
+    - When FastAPI /api/transcribe is reachable (local run_app.py or TRANSCRIBE_API_URL),
+      POSTs the audio directly to that endpoint.
+    - On Streamlit Community Cloud (no separate backend), sends the compact Opus WebM
+      recording through a hidden offscreen bridge input and transcribes server-side
+      in Python with Groq Whisper (API key stays 100% private on the server).
     """
     if "tts_enabled" not in st.session_state:
         st.session_state.tts_enabled = True
@@ -142,7 +168,11 @@ def render_voice_controller() -> Optional[str]:
     if "last_processed_audio_hash" not in st.session_state:
         st.session_state.last_processed_audio_hash = None
 
+    if "last_voice_status" not in st.session_state:
+        st.session_state.last_voice_status = "Click Speak — auto-stops when you pause"
+
     groq_ready = bool(_get_groq_api_key())
+    transcribe_url = _get_transcribe_api_url() or ""
     captured_transcript: Optional[str] = None
 
     with st.container():
@@ -167,36 +197,33 @@ def render_voice_controller() -> Optional[str]:
                 help="Speak order confirmations aloud",
             )
 
-        transcribe_url = _get_transcribe_api_url()
+        # Hidden offscreen text input used as browser->Python audio bridge on Streamlit Cloud
         if not transcribe_url:
-            audio_value = st.audio_input(
-                "Record voice command",
-                key="cloud_groq_audio_input",
+            bridge_val = st.text_input(
+                "_voice_b64_bridge",
+                key="_voice_b64_bridge",
                 label_visibility="collapsed",
-                disabled=not groq_ready,
-                help="Click to record, click stop when finished — transcribed by Groq Whisper",
             )
-            if not groq_ready:
-                st.warning("Set `GROQ_API_KEY` in Streamlit Secrets (or `.env`) to enable voice transcription.")
-            elif audio_value is not None:
-                audio_bytes = audio_value.getvalue()
-                audio_hash = hashlib.sha256(audio_bytes).hexdigest()
-                if audio_bytes and audio_hash != st.session_state.last_processed_audio_hash:
-                    st.session_state.last_processed_audio_hash = audio_hash
+            if bridge_val:
+                payload_hash = hashlib.sha256(bridge_val.encode("utf-8", errors="ignore")).hexdigest()
+                if payload_hash != st.session_state.last_processed_audio_hash:
+                    st.session_state.last_processed_audio_hash = payload_hash
                     with st.spinner("Transcribing with Groq Whisper..."):
                         try:
-                            captured_transcript = transcribe_audio_with_groq(
-                                audio_bytes=audio_bytes,
-                                lang_code=lang_code,
-                                filename=getattr(audio_value, "name", "voice_command.wav"),
-                            )
+                            txt = _decode_and_transcribe_bridge_payload(bridge_val)
+                            if txt:
+                                st.session_state.last_voice_status = f'Heard: "{txt}"'
+                                captured_transcript = txt
+                            else:
+                                st.session_state.last_voice_status = "No speech recognized."
                         except Exception as e:
                             err_msg = str(e)
                             if "401" in err_msg or "invalid_api_key" in err_msg.lower():
-                                st.error("Your `GROQ_API_KEY` was rejected by Groq (401 Invalid API Key). Please update it in Streamlit Secrets or `.env`.")
+                                st.session_state.last_voice_status = "Invalid GROQ_API_KEY (401)"
+                                st.error("Your `GROQ_API_KEY` was rejected by Groq (401 Invalid API Key). Update it in Streamlit Secrets or `.env`.")
                             else:
+                                st.session_state.last_voice_status = "Transcription failed — try again"
                                 st.warning(f"Voice transcription failed: {e}")
-            return captured_transcript
 
         is_dark = st.session_state.get("dark_mode", False)
         stop_bg = "#212723" if is_dark else "#F1ECE3"
@@ -204,6 +231,12 @@ def render_voice_controller() -> Optional[str]:
         stop_bd = "#38413C" if is_dark else "#DDD4C6"
         stop_hv = "#2A312D" if is_dark else "#E7DFD2"
         status_fg = "#9AA39C" if is_dark else "#5C574F"
+        safe_status = (
+            st.session_state.last_voice_status
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
 
         mic_html = f"""
         <!DOCTYPE html>
@@ -233,6 +266,7 @@ def render_voice_controller() -> Optional[str]:
                     gap: 6px;
                     transition: background 0.15s ease, transform 0.15s ease;
                     outline: none;
+                    white-space: nowrap;
                 }}
                 .mic-btn:hover {{ background: #B14D28; transform: translateY(-1px); }}
                 .mic-btn.listening {{
@@ -250,6 +284,7 @@ def render_voice_controller() -> Optional[str]:
                     font-weight: 600;
                     cursor: pointer;
                     outline: none;
+                    white-space: nowrap;
                 }}
                 .stop-btn:hover {{ background: {stop_hv}; }}
                 .status {{
@@ -258,6 +293,9 @@ def render_voice_controller() -> Optional[str]:
                     display: inline-flex;
                     align-items: center;
                     gap: 6px;
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
                 }}
                 .meter {{
                     display: none;
@@ -265,6 +303,7 @@ def render_voice_controller() -> Optional[str]:
                     height: 8px;
                     border-radius: 50%;
                     background: #C85A32;
+                    flex-shrink: 0;
                     animation: pulse 1.1s infinite;
                 }}
                 @keyframes pulse {{
@@ -280,10 +319,12 @@ def render_voice_controller() -> Optional[str]:
             <button id="stopBtn" class="stop-btn" onclick="manualStop()">Stop</button>
             <div class="status">
                 <span id="recDot" class="meter"></span>
-                <span id="statusText">Click Speak — auto-stops when you pause</span>
+                <span id="statusText">{safe_status}</span>
             </div>
 
             <script>
+                const TRANSCRIBE_URL = "{transcribe_url}";
+                const LANG_CODE = "{lang_code}";
                 let mediaRecorder = null;
                 let audioStream = null;
                 let audioCtx = null;
@@ -356,6 +397,42 @@ def render_voice_controller() -> Optional[str]:
                     }}
                 }}
 
+                function sendBlobToPythonBridge(blob) {{
+                    const reader = new FileReader();
+                    reader.onloadend = () => {{
+                        try {{
+                            const dataUrl = String(reader.result || '');
+                            const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+                            const payload = Date.now() + '|' + LANG_CODE + '|' + base64;
+                            const parentDoc = window.parent.document;
+                            const bridgeInput = parentDoc.querySelector('input[aria-label="_voice_b64_bridge"]');
+                            if (!bridgeInput) {{
+                                setUI(false, 'Voice bridge unavailable.');
+                                return;
+                            }}
+                            const nativeSetter = Object.getOwnPropertyDescriptor(window.parent.HTMLInputElement.prototype, "value")?.set ||
+                                                 Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+                            if (nativeSetter) nativeSetter.call(bridgeInput, payload);
+                            else bridgeInput.value = payload;
+
+                            bridgeInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            bridgeInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            bridgeInput.dispatchEvent(new KeyboardEvent('keydown', {{
+                                key: 'Enter',
+                                code: 'Enter',
+                                keyCode: 13,
+                                which: 13,
+                                bubbles: true,
+                                cancelable: true,
+                            }}));
+                            setUI(false, 'Transcribing with Groq Whisper...');
+                        }} catch (err) {{
+                            setUI(false, 'Could not send audio to server.');
+                        }}
+                    }};
+                    reader.readAsDataURL(blob);
+                }}
+
                 async function finishAndTranscribe() {{
                     if (!mediaRecorder || mediaRecorder.state === 'inactive') return;
                     isRecording = false;
@@ -387,7 +464,10 @@ def render_voice_controller() -> Optional[str]:
                         const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
                             ? 'audio/webm;codecs=opus'
                             : 'audio/webm';
-                        mediaRecorder = new MediaRecorder(audioStream, {{ mimeType }});
+                        mediaRecorder = new MediaRecorder(audioStream, {{
+                            mimeType,
+                            audioBitsPerSecond: 16000,
+                        }});
 
                         mediaRecorder.ondataavailable = (e) => {{
                             if (e.data && e.data.size > 0) chunks.push(e.data);
@@ -396,15 +476,19 @@ def render_voice_controller() -> Optional[str]:
                         mediaRecorder.onstop = async () => {{
                             cleanupAudio();
                             const blob = new Blob(chunks, {{ type: mimeType }});
-                            if (blob.size < 800) {{
+                            if (blob.size < 600) {{
                                 setUI(false, 'No speech detected. Try again.');
+                                return;
+                            }}
+                            if (!TRANSCRIBE_URL) {{
+                                sendBlobToPythonBridge(blob);
                                 return;
                             }}
                             try {{
                                 const form = new FormData();
                                 form.append('file', blob, 'voice_command.webm');
-                                form.append('lang', '{lang_code}');
-                                const resp = await fetch('{transcribe_url}', {{
+                                form.append('lang', LANG_CODE);
+                                const resp = await fetch(TRANSCRIBE_URL, {{
                                     method: 'POST',
                                     body: form,
                                 }});
@@ -421,7 +505,7 @@ def render_voice_controller() -> Optional[str]:
                                     setUI(false, 'No speech recognized.');
                                 }}
                             }} catch (err) {{
-                                setUI(false, 'API unreachable (start with run_app.py)');
+                                setUI(false, 'Transcription server unreachable.');
                             }}
                         }};
 
@@ -458,12 +542,10 @@ def render_voice_controller() -> Optional[str]:
                                     finishAndTranscribe();
                                 }}
                             }} else if (now - startTime > 6000) {{
-                                // No speech started within 6s
                                 finishAndTranscribe();
                             }}
                         }}, 120);
 
-                        // Hard cap at 15s
                         maxTimer = setTimeout(() => {{
                             if (isRecording) finishAndTranscribe();
                         }}, 15000);
@@ -478,7 +560,7 @@ def render_voice_controller() -> Optional[str]:
         """
         _safe_html_render(mic_html, height=46)
 
-    return None
+    return captured_transcript
 
 
 def _safe_html_render(html_content: str, height: int = 0):
@@ -493,11 +575,7 @@ def _safe_html_render(html_content: str, height: int = 0):
 
 def sanitize_text_for_speech(text: str) -> str:
     """
-    Sanitizes raw AI response text for natural-sounding Text-to-Speech:
-    - Strips all Unicode emojis, pictographs, dingbats, and variation selectors.
-    - Strips markdown formatting (headers, bold, italics, links, backticks, bullets).
-    - Replaces harsh punctuation (;, :, |) with natural pause commas.
-    - Removes ASCII emoticons and redundant symbols.
+    Sanitizes raw AI response text for natural-sounding Text-to-Speech.
     """
     if not text:
         return ""

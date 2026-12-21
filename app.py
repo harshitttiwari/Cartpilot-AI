@@ -306,6 +306,17 @@ st.markdown(
         div[data-testid="stCaptionContainer"] * {{
             color: {_muted} !important;
         }}
+        /* ── Hide internal voice audio bridge input offscreen ── */
+        div[data-testid="stTextInput"]:has(input[aria-label="_voice_b64_bridge"]) {{
+            position: fixed !important;
+            left: -9999px !important;
+            top: -9999px !important;
+            width: 1px !important;
+            height: 1px !important;
+            opacity: 0 !important;
+            pointer-events: none !important;
+            overflow: hidden !important;
+        }}
         div[data-testid="stAudioInput"] {{
             width: fit-content !important;
             max-width: 100% !important;
