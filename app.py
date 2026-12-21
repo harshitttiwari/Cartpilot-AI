@@ -338,8 +338,12 @@ st.markdown(
         div[data-testid="stAudioInput"] p,
         div[data-testid="stAudioInput"] time {{
             color: #FFFFFF !important;
+            background: transparent !important;
             font-weight: 600 !important;
             font-size: 0.8rem !important;
+        }}
+        div[data-testid="stAudioInput"] > div > div {{
+            background: transparent !important;
         }}
         .stProgress > div > div > div > div {{
             background: {_accent} !important;
