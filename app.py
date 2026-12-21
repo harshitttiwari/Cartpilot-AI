@@ -306,14 +306,40 @@ st.markdown(
         div[data-testid="stCaptionContainer"] * {{
             color: {_muted} !important;
         }}
-        div[data-testid="stAudioInput"] > div {{
-            background: {_card_alt} !important;
-            border: 1px solid {_border_strong} !important;
-            border-radius: 12px !important;
-            color: {_text} !important;
+        div[data-testid="stAudioInput"] {{
+            width: fit-content !important;
+            max-width: 100% !important;
+            margin: 2px 0 4px 0 !important;
         }}
-        div[data-testid="stAudioInput"] button {{
-            color: {_accent} !important;
+        div[data-testid="stAudioInput"] > div {{
+            background: {_accent} !important;
+            border: 1px solid {_accent} !important;
+            border-radius: 999px !important;
+            padding: 3px 14px 3px 8px !important;
+            min-height: 34px !important;
+            height: 34px !important;
+            width: fit-content !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            gap: 6px !important;
+            color: #FFFFFF !important;
+            box-shadow: 0 2px 6px rgba(200, 90, 50, 0.22) !important;
+        }}
+        div[data-testid="stAudioInput"] > div:hover {{
+            background: {_accent_hover} !important;
+            border-color: {_accent_hover} !important;
+        }}
+        div[data-testid="stAudioInput"] canvas {{
+            display: none !important;
+        }}
+        div[data-testid="stAudioInput"] button,
+        div[data-testid="stAudioInput"] button svg,
+        div[data-testid="stAudioInput"] span,
+        div[data-testid="stAudioInput"] p,
+        div[data-testid="stAudioInput"] time {{
+            color: #FFFFFF !important;
+            font-weight: 600 !important;
+            font-size: 0.8rem !important;
         }}
         .stProgress > div > div > div > div {{
             background: {_accent} !important;
