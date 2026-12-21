@@ -88,26 +88,41 @@ def transcribe_audio_with_groq(
     raise RuntimeError(f"Groq Whisper transcription failed: {last_err}")
 
 
-def _is_local_transcribe_api_available() -> bool:
+def _get_transcribe_api_url() -> Optional[str]:
     """
-    Returns True only when running on localhost/127.0.0.1 AND the local FastAPI
-    /api/transcribe server is listening on port 8000. On Streamlit Community Cloud
-    (or standalone `streamlit run app.py`), returns False so voice uses native
-    st.audio_input directly in Python.
+    Returns the backend /api/transcribe URL:
+    1. TRANSCRIBE_API_URL from env or Streamlit Secrets (for hosted deployments).
+    2. http://127.0.0.1:8000/api/transcribe if running locally and port 8000 is open.
+    3. None (falls back to secure Python-side st.audio_input).
     """
+    configured = os.getenv("TRANSCRIBE_API_URL")
+    if not configured:
+        try:
+            if hasattr(st, "secrets") and "TRANSCRIBE_API_URL" in st.secrets:
+                configured = st.secrets["TRANSCRIBE_API_URL"]
+        except Exception:
+            pass
+    if configured:
+        base = str(configured).strip().rstrip("/")
+        return base if base.endswith("/api/transcribe") else f"{base}/api/transcribe"
+
     try:
         headers = getattr(getattr(st, "context", None), "headers", None) or {}
         host = str(headers.get("Host") or headers.get("host") or "").lower()
         if host and not ("localhost" in host or "127.0.0.1" in host):
-            return False
+            return None
     except Exception:
         pass
 
     try:
         with socket.create_connection(("127.0.0.1", 8000), timeout=0.08):
-            return True
+            return "http://127.0.0.1:8000/api/transcribe"
     except OSError:
-        return False
+        return None
+
+
+def _is_local_transcribe_api_available() -> bool:
+    return _get_transcribe_api_url() is not None
 
 
 def render_voice_controller() -> Optional[str]:
@@ -152,7 +167,8 @@ def render_voice_controller() -> Optional[str]:
                 help="Speak order confirmations aloud",
             )
 
-        if not _is_local_transcribe_api_available():
+        transcribe_url = _get_transcribe_api_url()
+        if not transcribe_url:
             audio_value = st.audio_input(
                 "Record voice command",
                 key="cloud_groq_audio_input",
@@ -388,7 +404,7 @@ def render_voice_controller() -> Optional[str]:
                                 const form = new FormData();
                                 form.append('file', blob, 'voice_command.webm');
                                 form.append('lang', '{lang_code}');
-                                const resp = await fetch('http://127.0.0.1:8000/api/transcribe', {{
+                                const resp = await fetch('{transcribe_url}', {{
                                     method: 'POST',
                                     body: form,
                                 }});

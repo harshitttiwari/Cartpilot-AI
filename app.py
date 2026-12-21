@@ -306,6 +306,19 @@ st.markdown(
         div[data-testid="stCaptionContainer"] * {{
             color: {_muted} !important;
         }}
+        div[data-testid="stAudioInput"] > div {{
+            background: {_card_alt} !important;
+            border: 1px solid {_border_strong} !important;
+            border-radius: 12px !important;
+            color: {_text} !important;
+        }}
+        div[data-testid="stAudioInput"] button {{
+            color: {_accent} !important;
+        }}
+        .stProgress > div > div > div > div {{
+            background: {_accent} !important;
+            border-radius: 6px !important;
+        }}
         .stProgress > div > div {{
             background: {_green} !important;
             border-radius: 6px !important;
