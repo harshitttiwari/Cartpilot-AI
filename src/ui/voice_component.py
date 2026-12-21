@@ -1,6 +1,8 @@
 # voice_component.py
+import hashlib
 import os
 import re
+import socket
 import unicodedata
 import warnings
 from typing import Optional
@@ -86,12 +88,35 @@ def transcribe_audio_with_groq(
     raise RuntimeError(f"Groq Whisper transcription failed: {last_err}")
 
 
+def _is_local_transcribe_api_available() -> bool:
+    """
+    Returns True only when running on localhost/127.0.0.1 AND the local FastAPI
+    /api/transcribe server is listening on port 8000. On Streamlit Community Cloud
+    (or standalone `streamlit run app.py`), returns False so voice uses native
+    st.audio_input directly in Python.
+    """
+    try:
+        headers = getattr(getattr(st, "context", None), "headers", None) or {}
+        host = str(headers.get("Host") or headers.get("host") or "").lower()
+        if host and not ("localhost" in host or "127.0.0.1" in host):
+            return False
+    except Exception:
+        pass
+
+    try:
+        with socket.create_connection(("127.0.0.1", 8000), timeout=0.08):
+            return True
+    except OSError:
+        return False
+
+
 def render_voice_controller() -> Optional[str]:
     """
-    Renders an auto-stopping Groq Whisper voice bar above the chat area.
-    Uses browser MediaRecorder + Web Audio AnalyserNode to detect silence and
-    automatically stop recording ~1.5s after you finish speaking, then sends
-    the audio to FastAPI /api/transcribe (Groq Whisper).
+    Renders the Groq Whisper voice controller above the chat area:
+    - Locally with run_app.py (FastAPI :8000 active): uses auto-stop MediaRecorder
+      with Web Audio API silence detection -> POST /api/transcribe.
+    - On Streamlit Community Cloud (or standalone streamlit run app.py): uses
+      native st.audio_input -> transcribe_audio_with_groq() directly in Python.
     """
     if "tts_enabled" not in st.session_state:
         st.session_state.tts_enabled = True
@@ -99,7 +124,11 @@ def render_voice_controller() -> Optional[str]:
     if "selected_voice_lang" not in st.session_state:
         st.session_state.selected_voice_lang = "en-IN"
 
+    if "last_processed_audio_hash" not in st.session_state:
+        st.session_state.last_processed_audio_hash = None
+
     groq_ready = bool(_get_groq_api_key())
+    captured_transcript: Optional[str] = None
 
     with st.container():
         ctrl_col1, ctrl_col2 = st.columns([1.5, 1.0])
@@ -122,6 +151,36 @@ def render_voice_controller() -> Optional[str]:
                 value=st.session_state.tts_enabled,
                 help="Speak order confirmations aloud",
             )
+
+        if not _is_local_transcribe_api_available():
+            audio_value = st.audio_input(
+                "Record voice command",
+                key="cloud_groq_audio_input",
+                label_visibility="collapsed",
+                disabled=not groq_ready,
+                help="Click to record, click stop when finished — transcribed by Groq Whisper",
+            )
+            if not groq_ready:
+                st.warning("Set `GROQ_API_KEY` in Streamlit Secrets (or `.env`) to enable voice transcription.")
+            elif audio_value is not None:
+                audio_bytes = audio_value.getvalue()
+                audio_hash = hashlib.sha256(audio_bytes).hexdigest()
+                if audio_bytes and audio_hash != st.session_state.last_processed_audio_hash:
+                    st.session_state.last_processed_audio_hash = audio_hash
+                    with st.spinner("Transcribing with Groq Whisper..."):
+                        try:
+                            captured_transcript = transcribe_audio_with_groq(
+                                audio_bytes=audio_bytes,
+                                lang_code=lang_code,
+                                filename=getattr(audio_value, "name", "voice_command.wav"),
+                            )
+                        except Exception as e:
+                            err_msg = str(e)
+                            if "401" in err_msg or "invalid_api_key" in err_msg.lower():
+                                st.error("Your `GROQ_API_KEY` was rejected by Groq (401 Invalid API Key). Please update it in Streamlit Secrets or `.env`.")
+                            else:
+                                st.warning(f"Voice transcription failed: {e}")
+            return captured_transcript
 
         is_dark = st.session_state.get("dark_mode", False)
         stop_bg = "#212723" if is_dark else "#F1ECE3"
