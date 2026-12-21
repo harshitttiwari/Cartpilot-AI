@@ -151,7 +151,7 @@ def remove_item_from_cart(target: str) -> Optional[dict]:
     # Strip generic action/filler words dynamically
     clean_target = re.sub(r"\b(remove|delete|hata do|from my cart|from cart|my list|from my card|from my car|from list|please|the)\b", "", target_lower).strip()
     if not clean_target:
-        clean_target = target_lower
+        return None
 
     removed = None
 
@@ -544,13 +544,17 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
     # Check if this is a compound addition command ("Add 2 milk and checkout")
     has_add_intent = bool(parsed_intent and parsed_intent.items) or any(w in q_lower for w in ["add", "put", "need", "dalo", "chahiye", "le lo"])
 
-    # Fast Match: Checkout (English & Hindi: 'checkout', 'check out', 'scout', 'place order')
-    if (action == ACTION_CHECKOUT or any(w in q_lower for w in ["checkout", "check out", "scout", "place order", "order place", "order kar do", "final order"])) and not has_add_intent:
+    # Fast Match: Checkout (English & Hindi: 'checkout', 'check out', 'place order')
+    if (action == ACTION_CHECKOUT or any(w in q_lower for w in ["checkout", "check out", "place order", "order place", "order kar do", "final order"])) and not has_add_intent:
+        confirm_msg = build_order_confirmation_message(ACTION_CHECKOUT)
+        had_items = get_cart_items_count() > 0
+        if had_items:
+            clear_cart()
         return {
             "action": ACTION_CHECKOUT,
-            "cart_changed": False,
+            "cart_changed": had_items,
             "needs_clarification": False,
-            "confirmation_override": build_order_confirmation_message(ACTION_CHECKOUT),
+            "confirmation_override": confirm_msg,
         }
 
     # 1. Check for Ordinal References ('add the second one', 'first and second item')
@@ -634,7 +638,7 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
                     "action": ACTION_ADD_TO_CART,
                     "cart_changed": True,
                     "needs_clarification": False,
-                    "confirmation_override": f"🛒 Added both {names_str} to your shopping list! (Total: **${get_cart_total():.2f}**)",
+                    "confirmation_override": f"🛒 Added both {names_str} to your shopping list! (Total: **\\${get_cart_total():.2f}**)",
                 }
             else:
                 res = add_item_to_cart(pronoun_match, quantity=1)
@@ -644,31 +648,32 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
                     "cart_changed": True,
                     "needs_clarification": False,
                     "added_info": res,
-                    "confirmation_override": f"🛒 Added **1x {pronoun_match['name']}** ({pronoun_match.get('unit', '')}) to your shopping list! (Subtotal: **${get_cart_total():.2f}**)",
+                    "confirmation_override": f"🛒 Added **1x {pronoun_match['name']}** ({pronoun_match.get('unit', '')}) to your shopping list! (Subtotal: **\\${get_cart_total():.2f}**)",
                 }
 
-    # 5. Remove Item Action (supports multi-item remove_items from LLM + exclusion/single removal)
+    # 5. Remove Item Action (check exclusion 'except'/'keep only' FIRST so LLM misparse never deletes the kept item)
     if action == ACTION_REMOVE_ITEM or re.search(r"\b(?:except|keep only)\b", q_lower):
-        rem_list = getattr(parsed_intent, "remove_items", None) or []
-        if rem_list:
-            removed_names = []
-            for target_name in rem_list:
-                rem = remove_item_from_cart(target_name)
-                if rem:
-                    removed_names.append(rem["name"])
-            if removed_names:
-                total = get_cart_total()
-                count = get_cart_items_count()
-                return {
-                    "action": ACTION_REMOVE_ITEM,
-                    "cart_changed": True,
-                    "needs_clarification": False,
-                    "confirmation_override": f"🗑️ Removed {', '.join(f'**{n}**' for n in removed_names)} from your shopping list.\n\n🛒 **Current List ({count} items • \\${total:.2f})**.",
-                }
-
         except_match = re.search(r"\bexcept\s+(.+)$", q_lower)
         keep_match = re.search(r"\bkeep\s+only\s+(.+)$", q_lower)
         keep_phrase = (except_match or keep_match).group(1).strip() if (except_match or keep_match) else None
+
+        if not keep_phrase:
+            rem_list = getattr(parsed_intent, "remove_items", None) or []
+            if rem_list:
+                removed_names = []
+                for target_name in rem_list:
+                    rem = remove_item_from_cart(target_name)
+                    if rem:
+                        removed_names.append(rem["name"])
+                if removed_names:
+                    total = get_cart_total()
+                    count = get_cart_items_count()
+                    return {
+                        "action": ACTION_REMOVE_ITEM,
+                        "cart_changed": True,
+                        "needs_clarification": False,
+                        "confirmation_override": f"🗑️ Removed {', '.join(f'**{n}**' for n in removed_names)} from your shopping list.\n\n🛒 **Current List ({count} items • \\${total:.2f})**.",
+                    }
 
         if keep_phrase:
             import difflib
@@ -726,13 +731,17 @@ def update_state_from_user_message(user_query: str, parsed_intent=None) -> dict:
                 "confirmation_override": f"Couldn't find '{target}' in your shopping list.",
             }
 
-    # 6. Checkout Action
+    # 6. Checkout Action (finalize order and clear cart)
     if action == ACTION_CHECKOUT:
+        confirm_msg = build_order_confirmation_message(ACTION_CHECKOUT)
+        had_items = get_cart_items_count() > 0
+        if had_items:
+            clear_cart()
         return {
             "action": ACTION_CHECKOUT,
-            "cart_changed": True,
+            "cart_changed": had_items,
             "needs_clarification": False,
-            "confirmation_override": build_order_confirmation_message(ACTION_CHECKOUT),
+            "confirmation_override": confirm_msg,
         }
 
     return {

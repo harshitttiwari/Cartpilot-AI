@@ -53,8 +53,8 @@ if not logger.handlers:
     console_handler.setFormatter(ShoppingAssistantFormatter(use_color=True))
     logger.addHandler(console_handler)
 
-    # 2. Persistent FileHandler (foodiebot.log)
-    log_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "foodiebot.log")
+    # 2. Persistent FileHandler (project root foodiebot.log)
+    log_file_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "foodiebot.log"))
     file_handler = logging.FileHandler(log_file_path, mode="a", encoding="utf-8")
     file_handler.setFormatter(ShoppingAssistantFormatter(use_color=False))
     logger.addHandler(file_handler)
